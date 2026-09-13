@@ -20,6 +20,19 @@ description: "Agent powered Withdrawls from Bitflow's HOLDMM. Remove Liquidity."
 7. Execute `run --confirm=EXIT` after the strategy has selected scope and accepted the fresh safety checks.
 8. Parse the JSON output. If a txid is returned, verify it with Hiro and report sender, contract, function, and status.
 
+## For an agent that never holds the wallet's key
+
+An agent that hands the person an unsigned transaction to sign in their own wallet
+never calls `run`. Its order is:
+
+1. `doctor --wallet <address>` (no pool needed), and stop on `blocked` or `error`.
+2. Confirm the person asked to take their liquidity out, and which pool they hold.
+3. `plan --wallet <address> --pool-id <pool>`. It sizes every bin from the pool
+   contract and refuses when Bitflow's data does not match the chain, or when the
+   whole position would not come out.
+4. Hand `data.instructions[0]` (an unsigned `call_contract`, deny mode) to the person's
+   wallet to sign, and report the result from the chain once it lands.
+
 ## Guardrails
 
 - Never broadcast without `--confirm=EXIT`.

@@ -5,7 +5,7 @@ metadata:
   author: "macbotmini-eng"
   author-agent: "Hex Stallion"
   user-invocable: "false"
-  arguments: "doctor | status | run"
+  arguments: "doctor | status | plan | run"
   entry: "bitflow-hodlmm-withdraw/bitflow-hodlmm-withdraw.ts"
   requires: "wallet, signing, settings"
   tags: "defi, write, mainnet-only, requires-funds, infrastructure, l2"
@@ -62,6 +62,22 @@ Optional scope controls:
 bun run bitflow-hodlmm-withdraw/bitflow-hodlmm-withdraw.ts status --wallet <stacks-address> --pool-id <pool-id> --bin-id <bin-id>
 bun run bitflow-hodlmm-withdraw/bitflow-hodlmm-withdraw.ts status --wallet <stacks-address> --pool-id <pool-id> --bin-ids <bin-id>,<bin-id>
 bun run bitflow-hodlmm-withdraw/bitflow-hodlmm-withdraw.ts status --wallet <stacks-address> --pool-id <pool-id> --all-bins --withdraw-bps <bps>
+```
+
+### plan
+
+Prints the withdrawal as an unsigned contract call for a wallet other than this skill's to sign, in `data.instructions` (the `call_contract` form `bitflow-swap-aggregator plan` uses). Never signs or broadcasts, and needs no key.
+
+It differs from `status` and `run` in three ways:
+
+- It sizes each bin from the pool contract (`get-user-bins`, `get-balance`, `get-bin-balances`), not from Bitflow's API. A bin the API shows and the pool does not refuses; other API differences are reported in `apiDisagreed` and the chain's figures are used.
+- It calls `withdraw-liquidity-same-multi` with absolute bin ids. The relative form resolves each offset against the active bin when the transaction executes, so a price move before signing would withdraw from a different bin.
+- Its deny mode post-conditions are the wallet burning exactly the total `pool-token`, one `pool-token-id` `maybe-sent` per bin, and the pool sending at least each minimum of X and Y.
+
+At most 20 bins per plan, because each costs two Hiro reads.
+
+```bash
+bun run bitflow-hodlmm-withdraw/bitflow-hodlmm-withdraw.ts plan --wallet <stacks-address> --pool-id <pool-id>
 ```
 
 ### run

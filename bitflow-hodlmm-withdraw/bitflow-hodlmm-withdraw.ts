@@ -10,7 +10,9 @@ import {
   Pc,
   PostConditionMode,
   broadcastTransaction,
+  type ClarityValue,
   contractPrincipalCV,
+  fetchCallReadOnlyFunction,
   getAddressFromPrivateKey,
   intCV,
   listCV,
@@ -33,7 +35,19 @@ const DEFAULT_MIN_GAS_RESERVE_USTX = 100_000n;
 const DEFAULT_FEE_USTX = 50_000n;
 const DEFAULT_WAIT_SECONDS = 120;
 const HODLMM_LIQUIDITY_ROUTER = "SM1FKXGNZJWSTWDWXQZJNF7B5TV5ZB235JTCXYXKD.dlmm-liquidity-router-v-1-1";
-const WITHDRAW_FUNCTION = "withdraw-relative-liquidity-same-multi";
+// The ABSOLUTE bin id form. `withdraw-relative-liquidity-same-multi` adds each
+// offset to the pool's active bin when the transaction EXECUTES, so a price move
+// between building and signing withdraws from a different bin than the one
+// sized, and the transaction aborts (router.clar, fold-withdraw-relative-liquidity-
+// same-multi). Read on mainnet 2026-09-13.
+const WITHDRAW_FUNCTION = "withdraw-liquidity-same-multi";
+/** The core's signed bin id is the unsigned one the pool and API use, minus this (core.clar CENTER_BIN_ID). */
+const CENTER_BIN_ID = 500;
+/**
+ * The most bins one `plan` sizes from the pool contract. Each costs two Hiro reads,
+ * and Hiro allows 50 a minute without an API key.
+ */
+const PLAN_MAX_BINS = 20;
 const DLP_ASSET_NAME = "pool-token";
 const DLP_TOKEN_ID_ASSET_NAME = "pool-token-id";
 
@@ -1036,7 +1050,7 @@ async function buildAndBroadcast(context: Context, privateKey: string, fee: bigi
   const { address: yAddress, name: yName } = parseContractId(context.pool.tokenY.contract);
 
   const withdrawPositions = context.selectedBins.map((bin) => tupleCV({
-    "active-bin-id-offset": intCV(bin.activeBinOffset),
+    "bin-id": intCV(bin.binId - CENTER_BIN_ID),
     amount: uintCV(bin.amount),
     "min-x-amount": uintCV(bin.minX),
     "min-y-amount": uintCV(bin.minY),
@@ -1125,7 +1139,273 @@ function txProofData(context: Context, signer: { source: string; address: string
   };
 }
 
+/**
+ * A read-only call to the pool contract, as the wallet.
+ */
+async function readPool(context: Context, functionName: string, functionArgs: ClarityValue[]): Promise<ClarityValue> {
+  const { address, name } = parseContractId(context.pool.poolContract);
+  return fetchCallReadOnlyFunction({
+    contractAddress: address, contractName: name, functionName, functionArgs,
+    senderAddress: context.wallet, network: STACKS_MAINNET,
+  });
+}
+
+function okValue(cv: ClarityValue, label: string): ClarityValue {
+  if (cv.type !== "ok") throw new BlockedError("CHAIN_READ_FAILED", `${label} did not return ok`, "Re-run plan; nothing was built.");
+  return cv.value;
+}
+
+function uintOf(cv: ClarityValue | undefined, label: string): bigint {
+  if (!cv || cv.type !== "uint") throw new BlockedError("CHAIN_READ_FAILED", `${label} is not a uint`, "Re-run plan; nothing was built.");
+  return BigInt(cv.value);
+}
+
+/**
+ * The selected bins sized from the POOL CONTRACT, not from Bitflow's API.
+ *
+ * `status` and `run` size from the API. An unsigned withdraw a person signs is
+ * sized from the chain: the wallet's shares per bin (`get-balance`), and each bin's
+ * X, Y and share supply (`get-bin-balances`), with the pool's own proportional
+ * math (core.clar `withdraw-liquidity`, no fee). A bin the API shows and the pool
+ * does not refuses, so an out-of-date feed cannot size a withdraw of money the
+ * wallet no longer has there. Where the API's figures differ from the chain's, the
+ * chain's are used and the difference is reported.
+ */
+async function chainSizedBins(context: Context, opts: SharedOptions): Promise<{ bins: PositionCandidate[]; apiDisagreed: Array<{ binId: number; field: string; api: string; chain: string }> }> {
+  if (context.selectedBins.length > PLAN_MAX_BINS) {
+    throw new BlockedError(
+      "TOO_MANY_BINS",
+      `${context.selectedBins.length} bins are selected, and one plan sizes at most ${PLAN_MAX_BINS} from the pool contract.`,
+      "Select fewer bins with --bin-ids and plan the rest separately.",
+    );
+  }
+  const onChain = okValue(await readPool(context, "get-user-bins", [principalCV(context.wallet)]), "get-user-bins");
+  if (onChain.type !== "list") throw new BlockedError("CHAIN_READ_FAILED", "get-user-bins is not a list", "Re-run plan; nothing was built.");
+  const chainBinIds = new Set(onChain.value.map((v) => Number(uintOf(v, "get-user-bins item"))));
+
+  // WHOLE POSITION means every bin the pool contract lists for the wallet. The pool
+  // removes a bin from `get-user-bins` when its balance reaches zero
+  // (`update-user-balance`), so that list is exactly the bins holding shares. A bin
+  // Bitflow's API left out, or one whose API sizing failed, would otherwise stay
+  // behind while the plan said "all of your liquidity".
+  const wholePosition = context.selection.mode === "default-all-bins" || context.selection.mode === "all-bins";
+  if (wholePosition) {
+    const selectedIds = new Set(context.selectedBins.map((bin) => bin.binId));
+    const leftBehind = [...chainBinIds].filter((id) => !selectedIds.has(id));
+    if (leftBehind.length > 0 || context.skippedBins.length > 0) {
+      throw new BlockedError(
+        "INCOMPLETE_POSITION",
+        `The pool contract lists bins ${[...chainBinIds].join(", ")} for this wallet, and this plan would withdraw only `
+          + `${[...selectedIds].join(", ") || "none"}`
+          + `${context.skippedBins.length > 0 ? ` (skipped: ${context.skippedBins.map((b) => `${b.binId}: ${b.reason}`).join("; ")})` : ""}.`,
+        "Re-run plan once Bitflow's data has caught up; nothing was built.",
+        { chainBins: [...chainBinIds], selectedBins: [...selectedIds] },
+      );
+    }
+  }
+
+  const explicitAmount = parsePositiveBigInt(opts.amount, "--amount");
+  const { withdrawBps, slippageBps } = context.selection;
+  const apiDisagreed: Array<{ binId: number; field: string; api: string; chain: string }> = [];
+  const bins: PositionCandidate[] = [];
+  // One bin at a time, so the reads do not arrive as a burst.
+  for (const selected of context.selectedBins) {
+    if (!chainBinIds.has(selected.binId)) {
+      throw new BlockedError(
+        "DATA_MISMATCH",
+        `Bitflow's data shows liquidity in bin ${selected.binId}, and the pool contract does not.`,
+        "Re-run plan once Bitflow's data has caught up; nothing was built.",
+        { binId: selected.binId },
+      );
+    }
+    const shares = uintOf(okValue(await readPool(context, "get-balance", [uintCV(selected.binId), principalCV(context.wallet)]), "get-balance"), "get-balance");
+    const bin = okValue(await readPool(context, "get-bin-balances", [uintCV(selected.binId)]), "get-bin-balances");
+    if (bin.type !== "tuple") throw new BlockedError("CHAIN_READ_FAILED", "get-bin-balances is not a tuple", "Re-run plan; nothing was built.");
+    const reserveX = uintOf(bin.value["x-balance"], "x-balance");
+    const reserveY = uintOf(bin.value["y-balance"], "y-balance");
+    const binLiquidity = uintOf(bin.value["bin-shares"], "bin-shares");
+
+    const amount = explicitAmount ?? (() => {
+      const computed = (shares * BigInt(withdrawBps)) / 10_000n;
+      return computed > 0n ? computed : 1n;
+    })();
+    if (shares <= 0n || amount > shares) {
+      throw new BlockedError("AMOUNT_EXCEEDS_SHARES", `Bin ${selected.binId} holds ${shares} of this wallet's shares, and ${amount} were asked for.`, "Nothing was built.");
+    }
+    if (binLiquidity <= 0n) throw new BlockedError("CHAIN_READ_FAILED", `Bin ${selected.binId} has no shares`, "Nothing was built.");
+    const estimatedX = estimateTokenAmount(reserveX, amount, binLiquidity);
+    const estimatedY = estimateTokenAmount(reserveY, amount, binLiquidity);
+    const minX = applySlippage(estimatedX, slippageBps);
+    const minY = applySlippage(estimatedY, slippageBps);
+    if (minX <= 0n && minY <= 0n) {
+      // The core aborts when both minimums are zero (ERR_INVALID_MIN_AMOUNT).
+      throw new BlockedError("ZERO_MINIMUM_OUTPUT", `Bin ${selected.binId}: this amount would return nothing measurable.`, "Withdraw more of the bin; nothing was built.");
+    }
+    for (const [field, api, chain] of [["shares", selected.userLiquidity, shares], ["reserveX", selected.reserveX, reserveX], ["reserveY", selected.reserveY, reserveY], ["binLiquidity", selected.binLiquidity, binLiquidity]] as const) {
+      if (api !== chain) apiDisagreed.push({ binId: selected.binId, field, api: String(api), chain: String(chain) });
+    }
+    bins.push({
+      ...selected, userLiquidity: shares, binLiquidity, amount, reserveX, reserveY, estimatedX, estimatedY, minX, minY,
+    });
+  }
+  return { bins, apiDisagreed };
+}
+
+function assetId(asset: TokenAsset): string {
+  if (asset.kind === "stx") return "STX";
+  if (asset.kind === "ft" && asset.assetName) return `${asset.contract}::${asset.assetName}`;
+  throw new BlockedError("UNSUPPORTED_TOKEN", `Cannot name token ${asset.symbol} for a post-condition`, "Nothing was built.");
+}
+
+/** A floor on what the POOL sends, for one of the two tokens. Always present: deny mode aborts on any uncovered transfer, even of zero. */
+function poolFloor(context: Context, asset: TokenAsset, min: bigint): JsonMap {
+  const id = assetId(asset);
+  return id === "STX"
+    ? { type: "stx", principal: context.pool.poolContract, conditionCode: "gte", amount: String(min) }
+    : { type: "ft", principal: context.pool.poolContract, asset: asset.contract, assetName: asset.assetName, conditionCode: "gte", amount: String(min) };
+}
+
+/**
+ * The withdraw as an UNSIGNED contract call, for a wallet other than this skill's
+ * to sign, in the JSON form the bitflow-swap-aggregator `plan` uses: typed Clarity
+ * arguments and explicit deny mode post-conditions. Nothing here signs or
+ * broadcasts.
+ *
+ * The post-conditions, each matching an event a successful deny mode withdraw emits
+ * on mainnet (tx 0x7e262f4cb8937323b7d6f20ea43bf0ec5c7554827e557eb0e1180d8d5b5f10a6):
+ * - the wallet's `pool-token` shares are BURNED, exactly the total withdrawn: `eq`.
+ * - each bin's `pool-token-id` NFT is burned and re-minted to the same owner:
+ *   `maybe-sent`, the form every successful deny mode withdraw among the router's
+ *   last 100 mainnet transactions carries (24 of 24). `sent` has no such proof.
+ * - the pool sends at least each minimum of X and Y: `gte`, for both tokens always.
+ */
+function unsignedWithdrawInstruction(context: Context, bins: PositionCandidate[]): JsonMap {
+  const totals = sumCandidates(bins);
+  const pool = context.pool.poolContract;
+  const decimalsX = context.pool.tokenX.decimals ?? 6;
+  const decimalsY = context.pool.tokenY.decimals ?? 6;
+  const human = (amount: bigint, decimals: number) => Number(amount) / 10 ** decimals;
+  const share = context.selection.withdrawBps === 10_000 ? "all of your liquidity" : `${context.selection.withdrawBps / 100}% of your liquidity`;
+  return {
+    tool: "call_contract",
+    description: `Withdraw ${share} from ${context.pool.pair} (${context.pool.poolId}), ${bins.length} bin${bins.length === 1 ? "" : "s"}: at least ${human(totals.minX, decimalsX)} ${context.xAsset.symbol} and ${human(totals.minY, decimalsY)} ${context.yAsset.symbol}`,
+    params: {
+      contractAddress: HODLMM_LIQUIDITY_ROUTER.split(".")[0],
+      contractName: HODLMM_LIQUIDITY_ROUTER.split(".")[1],
+      functionName: WITHDRAW_FUNCTION,
+      functionArgs: [
+        {
+          type: "list",
+          value: bins.map((bin) => ({
+            type: "tuple",
+            value: {
+              "pool-trait": { type: "principal", value: pool },
+              "bin-id": { type: "int", value: String(bin.binId - CENTER_BIN_ID) },
+              amount: { type: "uint", value: String(bin.amount) },
+              "min-x-amount": { type: "uint", value: String(bin.minX) },
+              "min-y-amount": { type: "uint", value: String(bin.minY) },
+            },
+          })),
+        },
+        { type: "principal", value: context.pool.tokenX.contract },
+        { type: "principal", value: context.pool.tokenY.contract },
+        { type: "uint", value: String(totals.minX) },
+        { type: "uint", value: String(totals.minY) },
+      ],
+      postConditionMode: "deny",
+      postConditions: [
+        { type: "ft", principal: context.wallet, asset: pool, assetName: DLP_ASSET_NAME, conditionCode: "eq", amount: String(totals.withdrawAmount) },
+        ...bins.map((bin) => ({
+          type: "nft", principal: context.wallet, asset: pool, assetName: DLP_TOKEN_ID_ASSET_NAME, conditionCode: "maybe-sent",
+          value: { type: "tuple", value: { "token-id": { type: "uint", value: String(bin.binId) }, owner: { type: "principal", value: context.wallet } } },
+        })),
+        poolFloor(context, context.xAsset, totals.minX),
+        poolFloor(context, context.yAsset, totals.minY),
+      ],
+      // Read what arrived before doing anything with it: the amounts can differ
+      // from the estimate by up to the slippage allowed.
+      requires_residual_check: true,
+      delivers: [assetId(context.xAsset), assetId(context.yAsset)],
+    },
+  };
+}
+
+async function runPlan(opts: SharedOptions): Promise<void> {
+  try {
+    const context = await collectContext(opts);
+    if (context.pendingDepth > 0) {
+      blocked(
+        "plan",
+        "PENDING_TX",
+        `Wallet has ${context.pendingDepth} pending STX transaction(s)`,
+        "Wait for pending transactions to settle before planning a withdrawal.",
+        contextData(context)
+      );
+      return;
+    }
+    const { bins, apiDisagreed } = await chainSizedBins(context, opts);
+    const sized: Context = { ...context, selectedBins: bins, totals: sumCandidates(bins) };
+    const data = contextData(sized);
+    // `contextData` describes `run`'s conditions. This plan carries these, so the
+    // summary a reader relays must say these.
+    data.safety = {
+      ...(data.safety as JsonMap),
+      postconditions: [
+        `wallet burns exactly ${sized.totals.withdrawAmount} ${context.pool.poolContract}::${DLP_ASSET_NAME}`,
+        ...bins.map((bin) => `wallet may hand back ${context.pool.poolContract}::${DLP_TOKEN_ID_ASSET_NAME} token-id ${bin.binId} (burned and re-minted to the same owner)`),
+        `${context.pool.poolContract} sends >= ${sized.totals.minX} ${context.xAsset.symbol}`,
+        `${context.pool.poolContract} sends >= ${sized.totals.minY} ${context.yAsset.symbol}`,
+      ],
+      sftNote: "Sized from the pool contract. These are exactly the deny mode post-conditions data.instructions[0] carries.",
+    };
+    success("plan", {
+      ...data,
+      sizedFrom: "pool contract (get-user-bins, get-balance, get-bin-balances)",
+      apiDisagreed,
+      instructions: [unsignedWithdrawInstruction(sized, bins)],
+    });
+  } catch (error) {
+    printActionError("plan", error);
+  }
+}
+
 async function runDoctor(opts: SharedOptions): Promise<void> {
+  if (!opts.poolId) {
+    // No pool named: check what does not depend on one, for this wallet. An agent
+    // that has not yet seen which pools the wallet holds can still run its health
+    // check first, as this skill's manual asks; `status` and `plan` check the pool.
+    try {
+      if (!opts.wallet) throw new Error("--wallet is required");
+      const [stxAvailable, pending, routerContract, routerInterface] = await Promise.all([
+        getStxAvailable(opts.wallet),
+        getPendingTransactions(opts.wallet),
+        getContract(HODLMM_LIQUIDITY_ROUTER),
+        getContractInterface(HODLMM_LIQUIDITY_ROUTER),
+      ]);
+      const pendingDepth = Number(pending.total ?? pending.results?.length ?? 0);
+      const exposesWithdraw = Boolean(routerInterface.functions?.some((fn) => fn.name === WITHDRAW_FUNCTION && fn.access === "public"));
+      const data: JsonMap = {
+        network: NETWORK,
+        wallet: opts.wallet,
+        router: { contract: HODLMM_LIQUIDITY_ROUTER, function: WITHDRAW_FUNCTION, canonical: routerContract.canonical, exposesWithdraw },
+        stxAvailableUstx: stxAvailable,
+        pendingDepth,
+        note: "No --pool-id, so pool checks were skipped. status and plan check the pool.",
+      };
+      if (!routerContract.canonical || !exposesWithdraw) {
+        blocked("doctor", "UNSUPPORTED_ROUTER_INTERFACE", `Router ${HODLMM_LIQUIDITY_ROUTER} is not canonical or does not expose ${WITHDRAW_FUNCTION}`, "Re-verify the HODLMM liquidity router before attempting a write.", data);
+        return;
+      }
+      if (pendingDepth > 0) {
+        blocked("doctor", "PENDING_TX", `Wallet has ${pendingDepth} pending STX transaction(s)`, "Wait for pending transactions to settle before running a write.", data);
+        return;
+      }
+      success("doctor", data);
+    } catch (error) {
+      printActionError("doctor", error);
+    }
+    return;
+  }
   try {
     const context = await collectContext(opts);
     const signerSource = process.env.CLIENT_MNEMONIC
@@ -1229,7 +1509,9 @@ program
 
 function addSharedOptions(command: Command): Command {
   return command
-    .requiredOption("--pool-id <poolId>", "HODLMM pool id")
+    // Optional here so `doctor` can run before a pool is known; `status`, `plan` and
+    // `run` refuse without one (`collectContext`).
+    .option("--pool-id <poolId>", "HODLMM pool id (required by status, plan and run)")
     .requiredOption("--wallet <address>", "Stacks wallet address")
     .option("--bin-id <id>", "Specific HODLMM bin id to withdraw from")
     .option("--bin-ids <ids>", "Comma-separated HODLMM bin ids to withdraw from")
@@ -1251,6 +1533,12 @@ addSharedOptions(
     .command("status")
     .description("Preview HODLMM withdrawal options and selected bins without broadcasting")
 ).action((opts) => runStatus(opts));
+
+addSharedOptions(
+  program
+    .command("plan")
+    .description("Size the withdrawal from the pool contract and print it as an unsigned contract call for the wallet to sign; never signs or broadcasts")
+).action((opts) => runPlan(opts));
 
 addSharedOptions(
   program

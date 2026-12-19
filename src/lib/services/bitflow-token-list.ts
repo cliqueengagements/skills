@@ -6,8 +6,9 @@
  * Bitflow publishes the tokens it trades at `getAllTokensAndPools`. Since at least 19 December 2026
  * the list served by the gateway `bitflow-sdk-api-gateway-7owjsmt8.uc.gateway.dev` carries one blank
  * row: every field empty, and its decimals written as `NaN`. (The list at `api.bitflowapis.finance`,
- * the aggregator's default host, was clean that day.) `NaN` is not allowed in JSON, so the Bitflow SDK's own read of the list throws "Failed to parse JSON" and every
- * command that needs the list fails with it. The SDK also starts that read by itself the moment it is
+ * the aggregator's default host, was clean that day.) `NaN` is not allowed in JSON, so the Bitflow
+ * SDK's own read of the list throws "Failed to parse JSON" and every command that needs the list
+ * fails with it. The SDK also starts that read by itself the moment it is
  * created, and nothing waits on it, so under Bun the failure ends the whole process with exit code 1,
  * even in commands that never use the list.
  *
@@ -26,7 +27,8 @@
  *   (`getTokenListReport`) for commands to print.
  *
  * An HTTP error, a network error or a list with no tokens fails with the SDK's own words, as before.
- * Nothing here names the address, which can be a private gateway set through BITFLOW_API_HOST.
+ * No error or report names the configured address, which can be a private gateway set through
+ * BITFLOW_API_HOST.
  */
 
 import { BitflowSDK, type BitflowSDKConfig, type Token } from "@bitflowlabs/core-sdk";

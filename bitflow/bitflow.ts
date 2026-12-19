@@ -416,10 +416,13 @@ program
 
       const bitflowService = getBitflowService(NETWORK);
       const tokens = await bitflowService.getAvailableTokens();
+      // Present only when Bitflow's list could not be read as it stands: what was dropped and why.
+      const tokenList = bitflowService.getTokenListReport();
 
       printJson({
         network: NETWORK,
         tokenCount: tokens.length,
+        ...(tokenList && { tokenList }),
         tokens,
       });
     } catch (error) {

@@ -30,6 +30,7 @@ import {
   type Network,
 } from "../config/index.js";
 import type { Account, TransferResult } from "../transactions/builder.js";
+import { createBitflowSdk, getTokenListReport, type TokenListReport } from "./bitflow-token-list.js";
 
 // ============================================================================
 // Types
@@ -334,7 +335,8 @@ export class BitflowService {
     const config = getBitflowConfig();
 
     try {
-      this.sdk = new BitflowSDK({
+      // The SDK, with a token list that survives one broken row: see bitflow-token-list.ts.
+      this.sdk = createBitflowSdk({
         BITFLOW_API_HOST: config.apiHost,
         ...(config.apiKey && { BITFLOW_API_KEY: config.apiKey }),
         READONLY_CALL_API_HOST: config.readOnlyCallApiHost,
@@ -693,6 +695,14 @@ export class BitflowService {
       this.tokenCache = await sdk.getAvailableTokens();
     }
     return this.tokenCache.map((t: Token) => normalizeBitflowToken(t));
+  }
+
+  /**
+   * What the tolerant read of the token list dropped and why, or null when the SDK's own read was
+   * used. Commands that print the list print this with it, so a dropped row is never silent.
+   */
+  getTokenListReport(): TokenListReport | null {
+    return getTokenListReport(this.sdk);
   }
 
   private async ensureTokenCache(): Promise<Token[]> {

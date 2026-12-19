@@ -48,6 +48,21 @@ Lists live Bitflow tokens and optionally filters by symbol, token ID, or contrac
 bun run bitflow-swap-aggregator/bitflow-swap-aggregator.ts tokens --search stx
 ```
 
+`doctor`, `tokens` and `run` read the list through the Bitflow SDK. If Bitflow's list cannot be read as it stands (since 19 December 2026 it carries one blank row whose decimals are written `NaN`, which JSON does not allow), it is read again with each bare `NaN` value read as empty. Rows with no contract, or whose decimals are not a whole number from 0 to 18, are then dropped, never filled in, and the output of `doctor` and `tokens` gains a `tokenList` field saying what was dropped and why:
+
+```json
+"tokenList": {
+  "read": "tolerant",
+  "nanReadAsNull": 1,
+  "rowsListed": 205,
+  "rowsKept": 204,
+  "note": "1 row skipped: no contract",
+  "skipped": [{ "row": 74, "tokenId": null, "reason": "no contract" }]
+}
+```
+
+When Bitflow's list reads cleanly there is no `tokenList` field and nothing changes.
+
 ### quote
 
 Fetches the current Bitflow aggregator quote and best route.

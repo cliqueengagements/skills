@@ -218,16 +218,25 @@ async function fetchJson<T>(url: string): Promise<T> {
   return response.json() as Promise<T>;
 }
 
+// The SDK with a token list that survives one broken row (see src/lib/services/bitflow-token-list.ts):
+// its own read is used whenever it parses; only a list it cannot parse is read tolerantly, and what that
+// drops is reported. Loaded here, not at the top, so quote and plan never load the SDK at all.
 async function createBitflowSdk(): Promise<BitflowSdkLike> {
-  const { BitflowSDK } = await import("@bitflowlabs/core-sdk") as any;
-  return new BitflowSDK({
+  const { createBitflowSdk: createTolerantSdk } = await import("../src/lib/services/bitflow-token-list.js");
+  return createTolerantSdk({
     BITFLOW_API_HOST: process.env.BITFLOW_API_HOST || "https://api.bitflowapis.finance",
     API_HOST: process.env.API_HOST || "https://api.bitflowapis.finance",
     STACKS_API_HOST: process.env.STACKS_API_HOST || "https://api.hiro.so",
     READONLY_CALL_API_HOST: process.env.READONLY_CALL_API_HOST || "https://api.hiro.so",
     KEEPER_API_HOST: process.env.KEEPER_API_HOST || "https://api.bitflowapis.finance",
     KEEPER_API_URL: process.env.KEEPER_API_URL || "https://api.bitflowapis.finance",
-  });
+  }) as unknown as BitflowSdkLike;
+}
+
+/** What the tolerant read of the token list dropped and why, or null when the SDK's own read was used. */
+async function tokenListReport(sdk: BitflowSdkLike): Promise<JsonMap | null> {
+  const { getTokenListReport } = await import("../src/lib/services/bitflow-token-list.js");
+  return getTokenListReport(sdk) as unknown as JsonMap | null;
 }
 
 const originalConsole = {
@@ -1119,6 +1128,7 @@ async function runDoctor(opts: SharedOptions) {
     if (NETWORK !== "mainnet") throw new BlockedError("MAINNET_ONLY", "bitflow-swap-aggregator is mainnet-only.", "Set NETWORK=mainnet.");
     const sdk = await createBitflowSdk();
     const tokens = await getTokens(sdk);
+    const tokenList = await tokenListReport(sdk);
     const walletChecks: JsonMap = {};
     if (opts.wallet) {
       walletChecks.stxAvailable = await getStxAvailable(opts.wallet);
@@ -1133,6 +1143,7 @@ async function runDoctor(opts: SharedOptions) {
         getSwapParams: typeof sdk.getSwapParams === "function",
       },
       tokenCount: tokens.length,
+      ...(tokenList && { tokenList }),
       sampleTokens: tokens.slice(0, 10).map(tokenSummary),
       wallet: opts.wallet ?? null,
       walletChecks,
@@ -1146,11 +1157,13 @@ async function runTokens(opts: SharedOptions) {
   try {
     const sdk = await createBitflowSdk();
     let tokens = await getTokens(sdk);
+    const tokenList = await tokenListReport(sdk);
     if (opts.search) tokens = tokens.filter((token) => matchesToken(token, opts.search!));
     const limit = parseInteger(opts.limit, 50, "--limit");
     success("tokens", {
       count: tokens.length,
       showing: Math.min(tokens.length, limit),
+      ...(tokenList && { tokenList }),
       tokens: tokens.slice(0, limit).map(tokenSummary),
     });
   } catch (error) {

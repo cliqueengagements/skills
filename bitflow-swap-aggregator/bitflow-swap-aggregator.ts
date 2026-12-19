@@ -218,9 +218,9 @@ async function fetchJson<T>(url: string): Promise<T> {
   return response.json() as Promise<T>;
 }
 
-// The SDK with a token list that survives one broken row (see src/lib/services/bitflow-token-list.ts):
-// its own read is used whenever it parses; only a list it cannot parse is read tolerantly, and what that
-// drops is reported. Loaded here, not at the top, so quote and plan never load the SDK at all.
+// The SDK with a token list that survives a broken row (see src/lib/services/bitflow-token-list.ts):
+// every row is checked and an untradeable one dropped, never guessed, with what was dropped reported.
+// Loaded here, not at the top, so quote and plan never load the SDK at all.
 async function createBitflowSdk(): Promise<BitflowSdkLike> {
   const { createBitflowSdk: createTolerantSdk } = await import("../src/lib/services/bitflow-token-list.js");
   return createTolerantSdk({
@@ -233,7 +233,7 @@ async function createBitflowSdk(): Promise<BitflowSdkLike> {
   }) as unknown as BitflowSdkLike;
 }
 
-/** What the tolerant read of the token list dropped and why, or null when the SDK's own read was used. */
+/** What reading the token list dropped or read as null, and why, or null when nothing was. */
 async function tokenListReport(sdk: BitflowSdkLike): Promise<JsonMap | null> {
   const { getTokenListReport } = await import("../src/lib/services/bitflow-token-list.js");
   return getTokenListReport(sdk) as unknown as JsonMap | null;

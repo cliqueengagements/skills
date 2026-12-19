@@ -114,11 +114,10 @@ Output:
 }
 ```
 
-If Bitflow's list cannot be read as it stands (since 19 December 2026 it carries one blank row whose decimals are written `NaN`, which JSON does not allow), it is read again with each bare `NaN` value read as empty. Rows with no contract, or whose decimals are not a whole number from 0 to 18, are then dropped, never filled in, and the output gains a `tokenList` field saying what was dropped and why:
+Every row of Bitflow's list is checked before it is used. Rows with no contract, or whose decimals (their own or a wrapped contract's) are not a whole number from 0 to 18, are dropped, never filled in. If the list is not valid JSON because of bare `NaN` values (since at least 19 December 2026 it carries one blank row whose decimals are written `NaN`), each bare `NaN` is read as empty first. Whenever a row is dropped or a `NaN` read as empty, the output gains a `tokenList` field saying what and why:
 
 ```json
 "tokenList": {
-  "read": "tolerant",
   "nanReadAsNull": 1,
   "rowsListed": 205,
   "rowsKept": 204,
@@ -127,7 +126,7 @@ If Bitflow's list cannot be read as it stands (since 19 December 2026 it carries
 }
 ```
 
-When Bitflow's list reads cleanly there is no `tokenList` field and nothing changes.
+When nothing is dropped there is no `tokenList` field.
 
 ### get-swap-targets
 

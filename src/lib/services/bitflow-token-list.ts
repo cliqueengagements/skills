@@ -10,24 +10,28 @@
  * created, and nothing waits on it, so under Bun the failure ends the whole process with exit code 1,
  * even in commands that never use the list.
  *
- * What this changes:
+ * What this changes: the SDK's one read of the list is replaced by this one, whatever the list holds.
  *
- * - The SDK's own read runs first, unchanged. When it succeeds, its result is used exactly as before.
- * - Only when it fails to PARSE is the same address fetched again, with the same headers, and every
- *   bare `NaN` value (a value outside any string) read as `null`. Nothing else in the text changes.
- * - A row with no contract cannot be traded, so it is dropped. A row whose decimals are not a whole
- *   number from 0 to 18 (its own, or any wrapped contract's) is dropped too: decimals size every
- *   amount, so one is never guessed or filled in.
- * - What was dropped, and why, is kept with the SDK (`getTokenListReport`) for commands to print.
+ * - It asks the same address with the same headers and key as the SDK would (its own settings).
+ * - The text is parsed as it stands. Only when that fails is every bare `NaN` value (a value outside
+ *   any string) read as `null` and the text parsed again. Nothing else in the text changes.
+ * - Every row is then checked, on BOTH paths, before the SDK's mapping can turn a missing figure into
+ *   0. A row with no contract cannot be traded, so it is dropped. A row whose decimals are not a whole
+ *   number from 0 to 18 (its own, or any wrapped contract's), or whose wrapped contracts are not an
+ *   object, is dropped too: decimals size every amount, so one is never guessed or filled in.
+ * - The rows kept are mapped field for field as the SDK maps them, so a clean list reads exactly as
+ *   the SDK would have read it.
+ * - Whenever anything was dropped or read as null, what and why is kept with the SDK
+ *   (`getTokenListReport`) for commands to print.
  *
- * Any other failure (an HTTP error, a network error) is the SDK's own, untouched. Error messages here
- * never name the address, which can be a private gateway set through BITFLOW_API_HOST.
+ * An HTTP error, a network error or a list with no tokens fails with the SDK's own words, as before.
+ * Nothing here names the address, which can be a private gateway set through BITFLOW_API_HOST.
  */
 
 import { BitflowSDK, type BitflowSDKConfig, type Token } from "@bitflowlabs/core-sdk";
 // The SDK's own settings object, the one its read of the list uses, after its constructor has merged
-// in what it was given. Reading the host and key from here is what sends the second read to the same
-// place, with the same key, as the first. (bitflow-token-list.test.ts holds this to the SDK.)
+// in what it was given. Reading the host and key from here is what sends this read to the place, with
+// the key, the SDK's own read would have used. (bitflow-token-list.test.ts holds this to the SDK.)
 import { configs as sdkConfigs } from "@bitflowlabs/core-sdk/dist/src/config.js";
 
 export const TOKEN_LIST_PATH = "/getAllTokensAndPools";
@@ -35,7 +39,7 @@ export const TOKEN_LIST_PATH = "/getAllTokensAndPools";
 /** The most decimal places a Stacks token is read with here. More is treated as broken, not as real. */
 export const MAX_DECIMALS = 18;
 
-export type SkipReason = "no contract" | "decimals not a whole number from 0 to 18";
+export type SkipReason = "no contract" | "decimals not a whole number from 0 to 18" | "wrapped contracts not an object";
 
 export interface SkippedRow {
   /** Position in Bitflow's list, counting from 1. */
@@ -44,9 +48,8 @@ export interface SkippedRow {
   reason: SkipReason;
 }
 
-/** Present only when the tolerant read was used. */
+/** Present only when a row was dropped or a bare NaN was read as null. */
 export interface TokenListReport {
-  read: "tolerant";
   /** How many bare NaN values were read as null. */
   nanReadAsNull: number;
   rowsListed: number;
@@ -107,8 +110,9 @@ function wholeDecimals(value: unknown): boolean {
 }
 
 /**
- * The rows that can be traded, and the ones that cannot with the reason. A row needs a contract, and
- * whole decimals from 0 to 18 for itself and for every wrapped contract it lists.
+ * The rows that can be traded, and the ones that cannot with the reason. A row needs a contract, whole
+ * decimals from 0 to 18 for itself and for every wrapped contract it lists, and its wrapped contracts
+ * (when it has any) as an object: a string there would be split into letters by the SDK's mapping.
  *
  * STX is listed with the TEXT "null" as its contract, which is how Bitflow marks the native coin, so
  * only a missing or empty contract counts as none.
@@ -125,7 +129,11 @@ export function screenTokenRows(rows: unknown[]): { kept: Record<string, any>[];
       skip("no contract");
       return;
     }
-    const wrapped = row.wrapTokens !== null && typeof row.wrapTokens === "object" ? Object.values(row.wrapTokens) : [];
+    if (row.wrapTokens !== undefined && row.wrapTokens !== null && typeof row.wrapTokens !== "object") {
+      skip("wrapped contracts not an object");
+      return;
+    }
+    const wrapped = row.wrapTokens ? Object.values(row.wrapTokens) : [];
     if (!wholeDecimals(row.tokenDecimals) || wrapped.some((w: any) => !wholeDecimals(w?.tokenDecimals))) {
       skip("decimals not a whole number from 0 to 18");
       return;
@@ -210,32 +218,40 @@ function bitflowHeaders(): Record<string, string> {
 }
 
 /**
- * The tolerant read: the SDK's address and headers, bare NaN read as null, untradeable rows dropped.
- * Used only after the SDK's own read has failed to parse.
+ * The list: the SDK's address and headers, bare NaN read as null only when the text does not parse,
+ * every row checked, and the rows kept mapped as the SDK maps them. The report is null when nothing
+ * was dropped and nothing read as null.
  */
-export async function readTokenListTolerantly(): Promise<{ tokens: Token[]; report: TokenListReport }> {
+export async function readTokenList(): Promise<{ tokens: Token[]; report: TokenListReport | null }> {
   const response = await fetch(`${sdkConfigs.BITFLOW_API_HOST}${TOKEN_LIST_PATH}`, { headers: bitflowHeaders() });
-  if (!response.ok) throw new Error(`Bitflow's token list answered HTTP ${response.status}`);
-  const { text, replaced } = replaceBareNaN(await response.text());
+  // The SDK's own words for this failure and the last one below, so callers see what they saw before.
+  if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+  const raw = await response.text();
   let data: any;
+  let nanReadAsNull = 0;
   try {
-    data = JSON.parse(text);
-  } catch (cause) {
-    throw new Error("Bitflow's token list is not valid JSON, even with each bare NaN read as null", { cause });
+    data = JSON.parse(raw);
+  } catch {
+    const { text, replaced } = replaceBareNaN(raw);
+    nanReadAsNull = replaced;
+    try {
+      data = JSON.parse(text);
+    } catch (cause) {
+      throw new Error(
+        replaced > 0
+          ? "Bitflow's token list is not valid JSON, even with each bare NaN read as null"
+          : "Bitflow's token list is not valid JSON",
+        { cause },
+      );
+    }
   }
-  if (!data || !Array.isArray(data.tokens)) throw new Error("Bitflow's token list has no list of tokens");
+  if (!data || !Array.isArray(data.tokens)) throw new Error("Unexpected data structure returned by API");
   const { kept, skipped } = screenTokenRows(data.tokens);
-  return {
-    tokens: kept.map(toSdkToken),
-    report: {
-      read: "tolerant",
-      nanReadAsNull: replaced,
-      rowsListed: data.tokens.length,
-      rowsKept: kept.length,
-      note: describeSkipped(skipped),
-      skipped,
-    },
-  };
+  const report: TokenListReport | null =
+    skipped.length > 0 || nanReadAsNull > 0
+      ? { nanReadAsNull, rowsListed: data.tokens.length, rowsKept: kept.length, note: describeSkipped(skipped), skipped }
+      : null;
+  return { tokens: kept.map(toSdkToken), report };
 }
 
 /** The two private parts of the SDK this reaches: where it keeps the list, and the read that fills it. */
@@ -243,26 +259,21 @@ interface SdkInternals {
   context: { availableTokens: Token[] };
   initializeContext(): Promise<void>;
 }
-const StrictSdk = BitflowSDK as unknown as new (config?: Partial<BitflowSDKConfig>) => SdkInternals;
+const SdkBase = BitflowSDK as unknown as new (config?: Partial<BitflowSDKConfig>) => SdkInternals;
 
 const REPORTS = new WeakMap<object, TokenListReport>();
 
 /**
- * The SDK with one change: its read of the list falls back to the tolerant read when, and only when,
- * its own read fails to parse. Overriding the read itself (rather than wrapping the callers) is what
- * also covers the read the SDK starts in its constructor, and its quotes, which size amounts from the
- * decimals in this same list.
+ * The SDK with one change: its read of the list is `readTokenList`. Replacing the read itself (rather
+ * than wrapping the callers) is what also covers the read the SDK starts in its constructor, and its
+ * quotes, which size amounts from the decimals in this same list.
  */
-class TolerantBitflowSdk extends StrictSdk {
+class TolerantBitflowSdk extends SdkBase {
   override async initializeContext(): Promise<void> {
-    try {
-      await super.initializeContext();
-    } catch (error) {
-      if (!(error instanceof SyntaxError)) throw error;
-      const { tokens, report } = await readTokenListTolerantly();
-      this.context.availableTokens = tokens;
-      REPORTS.set(this, report);
-    }
+    const { tokens, report } = await readTokenList();
+    this.context.availableTokens = tokens;
+    if (report) REPORTS.set(this, report);
+    else REPORTS.delete(this);
   }
 }
 
@@ -271,7 +282,7 @@ export function createBitflowSdk(config?: Partial<BitflowSDKConfig> & Record<str
   return new TolerantBitflowSdk(config) as unknown as BitflowSDK;
 }
 
-/** What the tolerant read dropped, or null when the SDK's own read was used (or none has run). */
+/** What the last read of the list dropped or read as null, and why; null when nothing (or none has run). */
 export function getTokenListReport(sdk: object | null | undefined): TokenListReport | null {
   return (sdk && REPORTS.get(sdk)) ?? null;
 }

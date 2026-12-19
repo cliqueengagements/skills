@@ -3,9 +3,10 @@
  *
  * The recording is Bitflow's own answer at getAllTokensAndPools on 19 December 2026, byte for byte:
  * 205 rows, of which row 74 is blank, every field null and its decimals written `NaN`, which JSON
- * does not allow. The SDK's own read throws on it; these tests hold the tolerant read to four things:
- * it reads that list (dropping the blank row, with a note), it never guesses decimals, it never
- * rewrites text inside a string, and on a list the SDK CAN read it changes nothing at all.
+ * does not allow. The SDK's own read throws on it; these tests hold the replacement read to four
+ * things: it reads that list (dropping the blank row, with a note); it never guesses decimals, on a
+ * list that parses as much as on one that does not; it never rewrites text inside a string; and on a
+ * clean list it gives exactly what the SDK would have.
  *
  * Every network call is answered here (a stand-in `fetch`, or a local server for the command line
  * tests), so nothing leaves the machine.
@@ -22,7 +23,7 @@ import { getTokenDecimals } from "@bitflowlabs/core-sdk/dist/src/helpers/getToke
 import {
   createBitflowSdk,
   getTokenListReport,
-  readTokenListTolerantly,
+  readTokenList,
   replaceBareNaN,
   screenTokenRows,
 } from "./bitflow-token-list.js";
@@ -178,6 +179,20 @@ describe("screenTokenRows", () => {
     expect(skipped).toEqual([{ row: 1, tokenId: "token-x", reason: "decimals not a whole number from 0 to 18" }]);
   });
 
+  test("wrapped contracts that are not an object drop the row; none at all is fine", () => {
+    // The SDK's mapping would split a string into letters and read each as a wrapped contract.
+    const { kept, skipped } = screenTokenRows([
+      row({ wrapTokens: "ALEX" }),
+      row({ wrapTokens: 5 }),
+      row({ wrapTokens: true }),
+      row({ wrapTokens: null }),
+      row({ wrapTokens: undefined }),
+      row({ wrapTokens: {} }),
+    ]);
+    expect(skipped).toEqual([1, 2, 3].map((n) => ({ row: n, tokenId: "token-x", reason: "wrapped contracts not an object" })));
+    expect(kept).toHaveLength(3);
+  });
+
   test("STX, which Bitflow lists with the text \"null\" as its contract, is kept", () => {
     const stx = JSON.parse(STX_ROW);
     expect(stx.tokenContract).toBe("null");
@@ -205,7 +220,6 @@ describe("the recorded answer of 19 December 2026, with the blank row", () => {
     expect(tokens.find((t) => t.tokenId === "token-stx")?.tokenDecimals).toBe(6);
     expect(tokens.find((t) => t.tokenId === "token-sbtc")?.tokenDecimals).toBe(8);
     expect(getTokenListReport(sdk)).toEqual({
-      read: "tolerant",
       nanReadAsNull: 1,
       rowsListed: 205,
       rowsKept: 204,
@@ -239,17 +253,21 @@ describe("the recorded answer of 19 December 2026, with the blank row", () => {
     expect(calls.length).toBe(before); // held, not read again
   });
 
-  test("the second read goes to the same address with the same headers and key as the SDK's own", async () => {
-    serve(RECORDED);
-    await createBitflowSdk({ BITFLOW_API_HOST: HOST, BITFLOW_API_KEY: "test-key" }).getAvailableTokens();
-    expect(calls.length).toBeGreaterThanOrEqual(2);
-    for (const call of calls) {
-      expect(call.url).toBe(LIST_URL);
-      expect(call.headers).toEqual({ Accept: "application/json", "Content-Type": "application/json", "x-api-key": "test-key" });
+  test("the read goes to the address, with the headers and key, that the SDK's own read uses", async () => {
+    const base = { Accept: "application/json", "Content-Type": "application/json" };
+    for (const [key, headers] of [["test-key", { ...base, "x-api-key": "test-key" }], [undefined, base]] as const) {
+      // The SDK's own read, once, as the reference.
+      serve(CLEAN);
+      Object.assign(sdkConfigs, { BITFLOW_API_HOST: HOST, BITFLOW_API_KEY: key });
+      await fetchAllTokensFromAPI();
+      expect(calls).toEqual([{ url: LIST_URL, headers }]);
+      calls = [];
+      serve(RECORDED);
+      await createBitflowSdk({ BITFLOW_API_HOST: HOST, BITFLOW_API_KEY: key }).getAvailableTokens();
+      expect(calls.length).toBeGreaterThanOrEqual(1);
+      for (const call of calls) expect(call).toEqual({ url: LIST_URL, headers });
+      calls = [];
     }
-    calls = [];
-    await createBitflowSdk({ BITFLOW_API_HOST: HOST, BITFLOW_API_KEY: undefined }).getAvailableTokens();
-    for (const call of calls) expect(call.headers).toEqual({ Accept: "application/json", "Content-Type": "application/json" });
   });
 
   test("the host and key it reads are the SDK's own settings", () => {
@@ -272,6 +290,49 @@ describe("a row with a contract but NaN decimals", () => {
   });
 });
 
+describe("a list that parses, with one broken row", () => {
+  // The SDK maps a missing figure to 0 and keeps anything else as it came, so these used to reach
+  // quotes as sized amounts. Each is now dropped with a note, exactly as on a list that does not parse.
+  const SBTC_INDEX = (JSON.parse(CLEAN).tokens as Record<string, unknown>[]).findIndex((r) => r["token-id"] === "token-sbtc");
+  const withSbtcDecimals = (value: unknown) => {
+    const data = JSON.parse(CLEAN);
+    data.tokens[SBTC_INDEX].tokenDecimals = value;
+    return JSON.stringify(data);
+  };
+
+  for (const value of [null, "8", -1, 6.5, 99]) {
+    test(`sBTC with decimals ${JSON.stringify(value)} is dropped with a note`, async () => {
+      serve(withSbtcDecimals(value));
+      const sdk = createBitflowSdk({ BITFLOW_API_HOST: HOST });
+      const tokens = await sdk.getAvailableTokens();
+      expect(tokens.find((t) => t.tokenId === "token-sbtc")).toBeUndefined();
+      expect(tokens).toHaveLength(203);
+      expect(getTokenListReport(sdk)).toEqual({
+        nanReadAsNull: 0,
+        rowsListed: 204,
+        rowsKept: 203,
+        note: "1 row skipped: decimals not a whole number from 0 to 18",
+        skipped: [{ row: SBTC_INDEX + 1, tokenId: "token-sbtc", reason: "decimals not a whole number from 0 to 18" }],
+      });
+    });
+  }
+
+  test("the SDK alone would have sized sBTC with 0 decimals there: the guess being refused", async () => {
+    serve(withSbtcDecimals(null));
+    const tokens = await new BitflowSDK({ BITFLOW_API_HOST: HOST }).getAvailableTokens();
+    expect(tokens.find((t) => t.tokenId === "token-sbtc")?.tokenDecimals).toBe(0);
+  });
+
+  test("a real 0 is kept: the 11 tokens Bitflow lists with no decimal places", async () => {
+    serve(CLEAN);
+    const sdk = createBitflowSdk({ BITFLOW_API_HOST: HOST });
+    const tokens = await sdk.getAvailableTokens();
+    expect(tokens.filter((t) => t.tokenDecimals === 0)).toHaveLength(11);
+    expect(tokens).toHaveLength(204);
+    expect(getTokenListReport(sdk)).toBeNull();
+  });
+});
+
 describe("NaN inside a string value", () => {
   test("is read as the text it is", async () => {
     const named = JSON.stringify({ ...JSON.parse(STX_ROW), name: "NaN", symbol: "a NaN" });
@@ -285,15 +346,17 @@ describe("NaN inside a string value", () => {
 });
 
 describe("a clean answer", () => {
-  test("the tolerant read gives exactly what the SDK's own read gives", async () => {
+  test("the read gives exactly what the SDK's own read gives, and no report", async () => {
     serve(CLEAN);
-    const strict = await new BitflowSDK({ BITFLOW_API_HOST: HOST }).getAvailableTokens();
-    const { tokens, report } = await readTokenListTolerantly();
+    Object.assign(sdkConfigs, { BITFLOW_API_HOST: HOST });
+    const strict = await fetchAllTokensFromAPI();
+    const { tokens, report } = await readTokenList();
+    expect(strict).toHaveLength(204);
     expect(tokens).toEqual(strict);
-    expect(report).toMatchObject({ nanReadAsNull: 0, rowsListed: 204, rowsKept: 204, skipped: [] });
+    expect(report).toBeNull();
   });
 
-  test("when the SDK's own read succeeds nothing changes: same list, no second read, no note", async () => {
+  test("through the SDK nothing changes: same list, same number of reads, no note", async () => {
     serve(CLEAN);
     const strict = await new BitflowSDK({ BITFLOW_API_HOST: HOST }).getAvailableTokens();
     await settle();
@@ -308,27 +371,36 @@ describe("a clean answer", () => {
   });
 });
 
-describe("any other failure stays the SDK's own", () => {
-  test("an HTTP error is not read tolerantly", async () => {
+describe("failures keep the SDK's own words", () => {
+  test("an HTTP error fails as the SDK's read did, after one request", async () => {
     const sdk = await readAgainWith("not found", 404);
     await expect(sdk.getAvailableTokens()).rejects.toThrow("HTTP error! status: 404");
-    // The SDK's own read and nothing more.
     expect(calls).toHaveLength(1);
     expect(getTokenListReport(sdk)).toBeNull();
   });
 
-  test("the same blank row read again after a clean list is still read tolerantly", async () => {
+  test("a list with no tokens fails as the SDK's read did", async () => {
+    const sdk = await readAgainWith('{"pools":[]}');
+    await expect(sdk.getAvailableTokens()).rejects.toThrow("Unexpected data structure returned by API");
+  });
+
+  test("a blank row that appears after a clean read is read around too, in one request", async () => {
     const sdk = await readAgainWith(RECORDED);
     expect(await sdk.getAvailableTokens()).toHaveLength(204);
-    expect(calls).toHaveLength(2); // the SDK's own read, then the tolerant one
+    expect(calls).toHaveLength(1);
     expect(getTokenListReport(sdk)?.note).toBe("1 row skipped: no contract");
   });
 
   test("text that is still not JSON is refused, and the message never names the address", async () => {
-    const sdk = await readAgainWith('{"tokens":[Infinity]}');
-    const error = await sdk.getAvailableTokens().then(() => null, (e: Error) => e);
-    expect(error?.message).toBe("Bitflow's token list is not valid JSON, even with each bare NaN read as null");
-    expect(error?.message).not.toContain(HOST);
+    for (const [body, message] of [
+      ['{"tokens":[Infinity]}', "Bitflow's token list is not valid JSON"],
+      ['{"tokens":[NaN, Infinity]}', "Bitflow's token list is not valid JSON, even with each bare NaN read as null"],
+    ] as const) {
+      const sdk = await readAgainWith(body);
+      const error = await sdk.getAvailableTokens().then(() => null, (e: Error) => e);
+      expect(error?.message).toBe(message);
+      expect(error?.message).not.toContain(HOST);
+    }
   });
 });
 

@@ -698,8 +698,8 @@ export class BitflowService {
   }
 
   /**
-   * What the tolerant read of the token list dropped and why, or null when the SDK's own read was
-   * used. Commands that print the list print this with it, so a dropped row is never silent.
+   * What reading the token list dropped or read as null, and why, or null when nothing was.
+   * Commands that print the list print this with it, so a dropped row is never silent.
    */
   getTokenListReport(): TokenListReport | null {
     return getTokenListReport(this.sdk);

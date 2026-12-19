@@ -1,7 +1,8 @@
 /**
  * Bitflow's token list with one broken row (src/lib/services/bitflow-token-list.ts).
  *
- * The recording is Bitflow's own answer at getAllTokensAndPools on 19 December 2026, byte for byte:
+ * The recording is Bitflow's own answer at bitflow-sdk-api-gateway-7owjsmt8.uc.gateway.dev/getAllTokensAndPools
+ * on 19 December 2026, byte for byte:
  * 205 rows, of which row 74 is blank, every field null and its decimals written `NaN`, which JSON
  * does not allow. The SDK's own read throws on it; these tests hold the replacement read to four
  * things: it reads that list (dropping the blank row, with a note); it never guesses decimals, on a
@@ -26,6 +27,7 @@ import {
   readTokenList,
   replaceBareNaN,
   screenTokenRows,
+  toSdkToken,
 } from "./bitflow-token-list.js";
 import { BitflowService } from "./bitflow.service.js";
 
@@ -179,7 +181,7 @@ describe("screenTokenRows", () => {
     expect(skipped).toEqual([{ row: 1, tokenId: "token-x", reason: "decimals not a whole number from 0 to 18" }]);
   });
 
-  test("wrapped contracts that are not an object drop the row; none at all is fine", () => {
+  test("wrapped contracts that are a truthy non-object drop the row; none at all is fine", () => {
     // The SDK's mapping would split a string into letters and read each as a wrapped contract.
     const { kept, skipped } = screenTokenRows([
       row({ wrapTokens: "ALEX" }),
@@ -192,6 +194,15 @@ describe("screenTokenRows", () => {
     expect(skipped).toEqual([1, 2, 3].map((n) => ({ row: n, tokenId: "token-x", reason: "wrapped contracts not an object" })));
     expect(kept).toHaveLength(3);
   });
+
+  for (const falsy of [false, 0, ""]) {
+    test(`wrapped contracts of ${JSON.stringify(falsy)} mean none, as the SDK reads them`, () => {
+      const { kept, skipped } = screenTokenRows([row({ wrapTokens: falsy })]);
+      expect(skipped).toEqual([]);
+      expect(kept).toHaveLength(1);
+      expect(toSdkToken(kept[0]!).wrapTokens).toBeNull();
+    });
+  }
 
   test("STX, which Bitflow lists with the text \"null\" as its contract, is kept", () => {
     const stx = JSON.parse(STX_ROW);
@@ -330,6 +341,34 @@ describe("a list that parses, with one broken row", () => {
     expect(tokens.filter((t) => t.tokenDecimals === 0)).toHaveLength(11);
     expect(tokens).toHaveLength(204);
     expect(getTokenListReport(sdk)).toBeNull();
+  });
+});
+
+describe("a NaN in a row that is kept", () => {
+  test("is read as null, the row stays, and the report still says so", async () => {
+    const priced = SBTC_ROW.replace(/"last_price":[^,}]+/, '"last_price":NaN');
+    expect(priced).toContain('"last_price":NaN');
+    serve(`{"tokens":[${STX_ROW},${priced}]}`);
+    const sdk = createBitflowSdk({ BITFLOW_API_HOST: HOST });
+    const tokens = await sdk.getAvailableTokens();
+    expect(tokens.map((t) => t.tokenId)).toEqual(["token-stx", "token-sbtc"]);
+    expect(tokens[1]!.priceData.last_price).toBeNull();
+    expect(tokens[1]!.tokenDecimals).toBe(8);
+    expect(getTokenListReport(sdk)).toEqual({ nanReadAsNull: 1, rowsListed: 2, rowsKept: 2, note: "no rows skipped", skipped: [] });
+  });
+});
+
+describe("falsy wrapped contracts, through the SDK", () => {
+  test("read exactly as the SDK reads them", async () => {
+    const rows = [false, 0, ""].map((w) => JSON.stringify({ ...JSON.parse(SBTC_ROW), wrapTokens: w }));
+    const body = `{"tokens":[${STX_ROW},${rows.join(",")}]}`;
+    serve(body);
+    Object.assign(sdkConfigs, { BITFLOW_API_HOST: HOST });
+    const strict = await fetchAllTokensFromAPI();
+    const { tokens, report } = await readTokenList();
+    expect(tokens).toHaveLength(4);
+    expect(tokens).toEqual(strict);
+    expect(report).toBeNull();
   });
 });
 

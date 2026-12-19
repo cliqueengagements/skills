@@ -48,7 +48,7 @@ Lists live Bitflow tokens and optionally filters by symbol, token ID, or contrac
 bun run bitflow-swap-aggregator/bitflow-swap-aggregator.ts tokens --search stx
 ```
 
-`doctor`, `tokens` and `run` read the list through the Bitflow SDK. Every row of Bitflow's list is checked before it is used. Rows with no contract, or whose decimals (their own or a wrapped contract's) are not a whole number from 0 to 18, are dropped, never filled in. If the list is not valid JSON because of bare `NaN` values (since at least 19 December 2026 it carries one blank row whose decimals are written `NaN`), each bare `NaN` is read as empty first. Whenever a row is dropped or a `NaN` read as empty, the output of `doctor` and `tokens` gains a `tokenList` field saying what and why:
+`doctor`, `tokens` and `run` read the list through the Bitflow SDK. Every row of Bitflow's list is checked before it is used. Rows with no contract, or whose decimals (their own or a wrapped contract's) are not a whole number from 0 to 18, are dropped, never filled in. If the list is not valid JSON because of bare `NaN` values, each bare `NaN` is read as empty first. Since at least 19 December 2026 the list served by the gateway `bitflow-sdk-api-gateway-7owjsmt8.uc.gateway.dev` carries one blank row whose decimals are written `NaN`; the list at `api.bitflowapis.finance`, this skill's default host, was clean that day. Whenever a row is dropped or a `NaN` read as empty, the output of `doctor` and `tokens` gains a `tokenList` field saying what and why:
 
 ```json
 "tokenList": {
@@ -60,7 +60,7 @@ bun run bitflow-swap-aggregator/bitflow-swap-aggregator.ts tokens --search stx
 }
 ```
 
-When nothing is dropped there is no `tokenList` field.
+When no row is dropped and no `NaN` was read as empty, there is no `tokenList` field. A `NaN` read as empty in a row that is kept (a price, say) still gives a `tokenList`, with `"note": "no rows skipped"`.
 
 ### quote
 

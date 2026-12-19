@@ -4,8 +4,9 @@
  * ## Plain version
  *
  * Bitflow publishes the tokens it trades at `getAllTokensAndPools`. Since at least 19 December 2026
- * that list carries one blank row: every field empty, and its decimals written as `NaN`. `NaN` is not
- * allowed in JSON, so the Bitflow SDK's own read of the list throws "Failed to parse JSON" and every
+ * the list served by the gateway `bitflow-sdk-api-gateway-7owjsmt8.uc.gateway.dev` carries one blank
+ * row: every field empty, and its decimals written as `NaN`. (The list at `api.bitflowapis.finance`,
+ * the aggregator's default host, was clean that day.) `NaN` is not allowed in JSON, so the Bitflow SDK's own read of the list throws "Failed to parse JSON" and every
  * command that needs the list fails with it. The SDK also starts that read by itself the moment it is
  * created, and nothing waits on it, so under Bun the failure ends the whole process with exit code 1,
  * even in commands that never use the list.
@@ -112,7 +113,8 @@ function wholeDecimals(value: unknown): boolean {
 /**
  * The rows that can be traded, and the ones that cannot with the reason. A row needs a contract, whole
  * decimals from 0 to 18 for itself and for every wrapped contract it lists, and its wrapped contracts
- * (when it has any) as an object: a string there would be split into letters by the SDK's mapping.
+ * (when it has any) as an object: a non-empty string there would be split into letters by the SDK's
+ * mapping.
  *
  * STX is listed with the TEXT "null" as its contract, which is how Bitflow marks the native coin, so
  * only a missing or empty contract counts as none.
@@ -129,7 +131,8 @@ export function screenTokenRows(rows: unknown[]): { kept: Record<string, any>[];
       skip("no contract");
       return;
     }
-    if (row.wrapTokens !== undefined && row.wrapTokens !== null && typeof row.wrapTokens !== "object") {
+    // A falsy value (null, false, 0, "") means no wrapped contracts, as the SDK's mapping reads it.
+    if (row.wrapTokens && typeof row.wrapTokens !== "object") {
       skip("wrapped contracts not an object");
       return;
     }
@@ -197,6 +200,7 @@ export function toSdkToken(token: Record<string, any>): Token {
   if (token.layerOneAsset && Object.keys(token.layerOneAsset).length > 0) {
     mapped.layerOneAsset = {
       address: token.layerOneAsset.address || "",
+      // As in the SDK, a missing divisibility becomes 0; nothing in these skills reads it.
       divisibility: token.layerOneAsset.divisibility || 0,
       icon: token.layerOneAsset.icon || "",
       isBitcoin: token.layerOneAsset.isBitcoin || false,

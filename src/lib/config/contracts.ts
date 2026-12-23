@@ -282,7 +282,7 @@ export interface BitflowConfig {
  *
  * Optional env vars for higher rate limits:
  *   - BITFLOW_API_KEY: Core API (tokens, quotes, routes)
- *   - BITFLOW_API_HOST: Override API host
+ *   - BITFLOW_API_HOST: Override API host (default: BITFLOW_PUBLIC_API)
  *   - BITFLOW_KEEPER_API_KEY: Keeper automation features
  *   - BITFLOW_KEEPER_API_HOST: Override Keeper API host
  *   - BITFLOW_READONLY_API_HOST: Override Stacks read-only node
@@ -293,7 +293,10 @@ export function getBitflowConfig(): BitflowConfig {
   const readOnlyCallApiHost = process.env.BITFLOW_READONLY_API_HOST || "https://api.hiro.so";
 
   return {
-    apiHost: process.env.BITFLOW_API_HOST || "https://bitflowsdk-api-test-7owjsmt8.uk.gateway.dev",
+    // The public gateway, the one this file already names. The default used to be a test gateway
+    // that answers 404 to everything (measured 19 and 23 December 2026), so the skill failed unless
+    // the variable was set.
+    apiHost: process.env.BITFLOW_API_HOST || BITFLOW_PUBLIC_API,
     apiKey: process.env.BITFLOW_API_KEY,
     readOnlyCallApiHost,
     keeperApiHost: process.env.BITFLOW_KEEPER_API_HOST || "https://bitflow-keeper-test-7owjsmt8.uc.gateway.dev",

@@ -8,11 +8,13 @@ import {
   getAlexContracts,
   getZestContracts,
   getWellKnownTokens,
+  getBitflowConfig,
   getBitflowContracts,
   getErc8004Contracts,
   ZEST_ASSETS,
   ZEST_ASSETS_LIST,
   BITFLOW_CONTRACTS,
+  BITFLOW_PUBLIC_API,
 } from "./contracts.js";
 
 describe("contracts config", () => {
@@ -76,6 +78,21 @@ describe("contracts config", () => {
   test("getBitflowContracts returns correct addresses", () => {
     expect(getBitflowContracts("mainnet").PRIMARY).toBe(BITFLOW_CONTRACTS.mainnet.PRIMARY);
     expect(getBitflowContracts("testnet").PRIMARY).toBe(BITFLOW_CONTRACTS.testnet.PRIMARY);
+  });
+
+  test("Bitflow's default host is the public gateway; BITFLOW_API_HOST overrides it, and a blank one does not", () => {
+    const before = process.env.BITFLOW_API_HOST;
+    try {
+      delete process.env.BITFLOW_API_HOST;
+      expect(getBitflowConfig().apiHost).toBe("https://bitflow-sdk-api-gateway-7owjsmt8.uc.gateway.dev");
+      process.env.BITFLOW_API_HOST = "";
+      expect(getBitflowConfig().apiHost).toBe(BITFLOW_PUBLIC_API);
+      process.env.BITFLOW_API_HOST = "https://elsewhere.test";
+      expect(getBitflowConfig().apiHost).toBe("https://elsewhere.test");
+    } finally {
+      if (before === undefined) delete process.env.BITFLOW_API_HOST;
+      else process.env.BITFLOW_API_HOST = before;
+    }
   });
 
   test("getErc8004Contracts returns registry addresses", () => {

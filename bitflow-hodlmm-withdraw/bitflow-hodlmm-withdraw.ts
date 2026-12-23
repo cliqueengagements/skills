@@ -12,6 +12,7 @@ import {
   broadcastTransaction,
   type ClarityValue,
   contractPrincipalCV,
+  createAddress,
   fetchCallReadOnlyFunction,
   getAddressFromPrivateKey,
   intCV,
@@ -362,7 +363,9 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
     if (!response.ok) {
       throw new HttpError(response.status, url, await response.text().catch(() => ""));
     }
-    return (await response.json()) as T;
+    const answer = (await response.json()) as T | null;
+    if (answer === null) throw new Error(`The answer from ${url} was empty`);
+    return answer;
   } catch (error) {
     if (error instanceof Error && error.name === "AbortError") {
       throw new Error(`Request timed out after ${FETCH_TIMEOUT_MS}ms: ${url}`);
@@ -401,10 +404,14 @@ function parseBps(value: string | undefined, fallback: number, label: string): n
   return parsed;
 }
 
+/** A Stacks mainnet address: its letters, its checksum, and a whole hash behind them (20 bytes; the library checks no length). */
+const isMainnetAddress = (text: string): boolean =>
+  /^S[PM][0-9A-HJKMNP-TV-Z]+$/.test(text) && validateStacksAddress(text) && createAddress(text).hash160.length === 40;
+
 /** The wallet as given, once it is known to be one: it goes into web addresses as it is, where "?" or "/" would ask another question. */
 function parseWallet(wallet: string | undefined): string {
   if (!wallet) throw new Error("--wallet is required");
-  if (!/^S[PM][0-9A-HJKMNP-TV-Z]+$/.test(wallet) || !validateStacksAddress(wallet)) throw new Error("--wallet must be a Stacks mainnet address");
+  if (!isMainnetAddress(wallet)) throw new Error("--wallet must be a Stacks mainnet address (it starts with SP or SM)");
   return wallet;
 }
 
@@ -413,8 +420,9 @@ function normalizeTxId(txid: string): string {
 }
 
 function parseContractId(contractId: string): { address: string; name: string } {
-  const [address, name] = contractId.split(".");
-  if (!address || !name) throw new Error(`Invalid contract identifier: ${contractId}`);
+  const [, address, name] = /^(S[PM][0-9A-HJKMNP-TV-Z]+)\.([a-zA-Z][a-zA-Z0-9_-]*)$/.exec(contractId) ?? [];
+  // Bitflow names the pool's contracts, and they go into web addresses too. What it sent is not repeated.
+  if (!address || !name) throw new Error("A contract's name is not one Stacks mainnet can hold");
   return { address, name };
 }
 
@@ -456,7 +464,7 @@ async function getBins(poolId: string): Promise<BinsResponse> {
 }
 
 async function getUserBins(wallet: string, poolId: string): Promise<Array<{ binId: number; userLiquidity: bigint; price?: string | number }>> {
-  const response = (await fetchJson<UserBinsResponse | null>(
+  const response = await fetchJson<UserBinsResponse>(
     `${BITFLOW_API}/api/app/v1/users/${wallet}/positions/${poolId}/bins?fresh=true`
   ).catch((error: unknown): UserBinsResponse => {
     // A wallet with nothing there gets this 404, or a list of bins at zero (both seen on 23 December).
@@ -464,22 +472,24 @@ async function getUserBins(wallet: string, poolId: string): Promise<Array<{ binI
     // same time, refuse. Any other failure is not an answer about the position.
     if (error instanceof HttpError && error.status === 404 && /has no pool bins/.test(error.body)) return { bins: [] };
     throw error;
-  })) ?? ({} as UserBinsResponse);
+  });
   // An empty result is told to the person as "nothing held", so it may come only from an answer read
   // whole: a list, whose every row names a bin and an amount. Anything else fails here.
   if (!Array.isArray(response.bins)) throw new Error(`Bitflow's position answer for ${poolId} has no list of bins`);
   const held = response.bins
-    .map((bin) => ({
-      binId: Number(asBigInt(bin?.bin_id, "a user bin's id")),
-      userLiquidity: asBigInt(bin.userLiquidity ?? bin.user_liquidity ?? bin.liquidity, "a user bin's liquidity"),
-      price: bin.price,
-    }))
+    .map((bin) => {
+      const binId = Number(asBigInt(bin?.bin_id, "a user bin's id"));
+      const userLiquidity = asBigInt(bin.userLiquidity ?? bin.user_liquidity ?? bin.liquidity, "a user bin's liquidity");
+      if (userLiquidity < 0n) throw new Error("a user bin's liquidity is below zero");
+      return { binId, userLiquidity, price: bin.price };
+    })
     .filter((bin) => bin.userLiquidity > 0n)
     .sort((a, b) => a.binId - b.binId);
-  // Bitflow counts the pool changes it has yet to read (0 every time it was looked at, on 23 December). An
-  // empty answer while some are waiting is not one read whole.
-  if (held.length === 0 && Number(response.meta?.unprocessedLiquidityEventCount ?? 0) !== 0) {
-    throw new Error(`Bitflow has not finished reading the latest changes in ${poolId}, so its empty answer is not taken as nothing held. Try again shortly`);
+  // With a list, Bitflow counts the pool changes it has yet to read (0 every time it was looked at, on 23 December). A list
+  // with nothing held is not one read whole while that count is anything but 0. The 404 above carries no count.
+  const waiting = response.meta?.unprocessedLiquidityEventCount ?? 0;
+  if (held.length === 0 && waiting !== 0 && waiting !== "0") {
+    throw new Error(`Bitflow may not have finished reading the latest changes in ${poolId}, so its empty answer is not taken as nothing held. Try again shortly`);
   }
   return held;
 }
@@ -496,7 +506,8 @@ async function getPendingTransactions(wallet: string): Promise<HiroMempoolRespon
 }
 
 async function getContract(contractId: string): Promise<ContractInfo> {
-  return fetchJson<ContractInfo>(`${HIRO_API}/extended/v1/contract/${contractId}`);
+  const { address, name } = parseContractId(contractId);
+  return fetchJson<ContractInfo>(`${HIRO_API}/extended/v1/contract/${address}.${name}`);
 }
 
 async function getContractInterface(contractId: string): Promise<ContractInterface> {

@@ -58,6 +58,16 @@ const NETWORK = {
   "up, and a bin has no amount": pool(`return Response.json({ bins: [{ bin_id: 460, shares: "100" }] });`),
   "up, and a bin's amount is blank": pool(`return Response.json({ bins: [{ bin_id: 460, userLiquidity: " " }] });`),
   "up, and a bin's amount is words": pool(`return Response.json({ bins: [{ bin_id: 460, userLiquidity: "PLANTED words" }] });`),
+  "up, and a bin's amount is a fraction": pool(`return Response.json({ bins: [{ bin_id: 460, userLiquidity: 0.5 }] });`),
+  "up, and a bin has two amounts, the first blank": pool(`return Response.json({ bins: [{ bin_id: 460, userLiquidity: "", liquidity: "0" }] });`),
+  "up, and a bin has two amounts": pool(`return Response.json({ bins: [{ bin_id: 460, userLiquidity: "100", liquidity: "0" }] });`),
+  "up, and the position is null": pool(`return Response.json(null);`),
+  "up, and a bin is null": pool(`return Response.json({ bins: [null] });`),
+  "up, and Bitflow has not caught up, no bins": pool(`return Response.json({ bins: [], meta: { unprocessedLiquidityEventCount: 2 } });`),
+  "up, and Bitflow has not caught up, bins at zero": pool(`return Response.json({ bins: [{ bin_id: 460, userLiquidity: 0 }], meta: { unprocessedLiquidityEventCount: "1" } });`),
+  "up, and Bitflow has not caught up, bins held": pool(`return Response.json({ bins: [{ bin_id: 460, userLiquidity: "100" }], meta: { unprocessedLiquidityEventCount: 2 } });`),
+  "up, and Bitflow has caught up, no bins": pool(`return Response.json({ bins: [], meta: { unprocessedLiquidityEventCount: 0 } });`),
+  "up, and a 500 carries the words of an empty position": pool(`return Response.json({ detail: "Pool dlmm_1 not found or user X has no pool bins" }, { status: 500 });`),
   "up, and there is no such pool": `
     if (url.includes("/positions/")) return Response.json({ detail: "Pool dlmm_1 not found or user X has no pool bins" }, { status: 404 });
     if (url.includes("/pools/")) return Response.json({ detail: "PLANTED words" }, { status: 404 });
@@ -100,7 +110,7 @@ describe("a failed run says why on stdout", () => {
 });
 
 describe("a wallet that holds nothing in the pool is told so: an answer, not a failure", () => {
-  for (const network of ["up, and the wallet never held the pool", "up, and the wallet left the pool"] as const) {
+  for (const network of ["up, and the wallet never held the pool", "up, and the wallet left the pool", "up, and Bitflow has caught up, no bins"] as const) {
     for (const action of ["plan", "status", "doctor"]) {
       test(`${action}: ${network}`, () => {
         const r = run([action, "--wallet", WALLET, "--pool-id", "dlmm_1"], network);
@@ -125,6 +135,13 @@ describe("a position answer that was not read whole is a failure, never \"nothin
     ["up, and a bin has no amount", /^a user bin's liquidity is missing$/],
     ["up, and a bin's amount is blank", /^a user bin's liquidity is not a valid integer$/],
     ["up, and a bin's amount is words", /^a user bin's liquidity is not a valid integer$/],
+    ["up, and a bin's amount is a fraction", /^a user bin's liquidity is not a valid integer$/],
+    ["up, and a bin has two amounts, the first blank", /^a user bin's liquidity is missing$/],
+    ["up, and the position is null", /^Bitflow's position answer for dlmm_1 has no list of bins$/],
+    ["up, and a bin is null", /^a user bin's id is missing$/],
+    ["up, and Bitflow has not caught up, no bins", /^Bitflow has not finished reading the latest changes in dlmm_1, so its empty answer is not taken as nothing held\. Try again shortly$/],
+    ["up, and Bitflow has not caught up, bins at zero", /^Bitflow has not finished reading the latest changes in dlmm_1/],
+    ["up, and a 500 carries the words of an empty position", /^HTTP 500 from \S+\/positions\/\S+$/],
   ];
   for (const [network, why] of UNREAD) {
     test(network, () => {
@@ -143,11 +160,36 @@ describe("a position answer that was not read whole is a failure, never \"nothin
   });
 });
 
+describe("the wallet address is checked before it goes into a web address", () => {
+  const OTHERS: [string, string][] = [
+    ["a query added", `${WALLET}?x=1`], ["a path", `../${WALLET}`], ["a contract", `${WALLET}.pool`], ["a testnet address", "ST2CY5V39NHDPWSXMW9QDT3HC3GD6Q6XX4CFRK9AG"],
+    ["one letter wrong", `${WALLET.slice(0, -1)}G`], ["a space after it", `${WALLET} `], ["words", "PLANTED words"], ["nothing", ""],
+  ];
+  for (const [name, wallet] of OTHERS) {
+    test(name, () => {
+      for (const args of [["doctor", "--wallet", wallet], ["plan", "--wallet", wallet, "--pool-id", "dlmm_1"]]) {
+        const r = run(args, "up, and the wallet holds the pool");
+        expect({ code: r.code, said: JSON.parse(r.out) }).toEqual({
+          code: 1, said: { status: "error", action: args[0], error: expect.stringMatching(/^--wallet (?:must be a Stacks mainnet address|is required)$/) },
+        });
+      }
+    });
+  }
+});
+
 describe("what did not fail is unchanged", () => {
   test("a wallet that holds the pool is shown the bins it holds", () => {
     const r = run(["status", "--wallet", WALLET, "--pool-id", "dlmm_1"], "up, and the wallet holds the pool");
     const said = JSON.parse(r.out);
     expect({ code: r.code, status: said.status, bins: said.data.selectedBins.map((bin: { binId: number }) => bin.binId) }).toEqual({ code: 0, status: "success", bins: [460] });
+  });
+
+  test("a held position is shown though Bitflow has more to read, and the first of two amounts counts", () => {
+    for (const network of ["up, and Bitflow has not caught up, bins held", "up, and a bin has two amounts"] as const) {
+      const r = run(["status", "--wallet", WALLET, "--pool-id", "dlmm_1"], network);
+      const said = JSON.parse(r.out);
+      expect({ network, code: r.code, bins: said.data?.selectedBins?.map((bin: { binId: number }) => bin.binId) }).toEqual({ network, code: 0, bins: [460] });
+    }
   });
 
   test("doctor on a wallet it could read succeeds, exit 0", () => {

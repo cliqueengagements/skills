@@ -108,7 +108,7 @@ All outputs are JSON to stdout.
 { "status": "blocked", "action": "...", "data": {}, "error": { "code": "...", "message": "...", "next": "..." } }
 ```
 
-`NO_POSITION` (blocked, exit code 0) means Bitflow's answer was read whole and shows nothing held by this wallet in that pool. An answer that could not be read is an error, never `NO_POSITION`.
+`NO_POSITION` (blocked, exit code 0) means Bitflow's answer was read whole and shows nothing held by this wallet in that pool. An answer that could not be read, or an empty one while Bitflow still has pool changes to read, is an error, never `NO_POSITION`.
 
 **Error** (exit code 1), including a command line that cannot be read, such as a missing `--wallet`:
 

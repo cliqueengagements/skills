@@ -20,6 +20,7 @@ import {
   principalCV,
   tupleCV,
   uintCV,
+  validateStacksAddress,
 } from "@stacks/transactions";
 import { STACKS_MAINNET } from "@stacks/network";
 
@@ -143,6 +144,7 @@ interface UserBinRecord {
 
 interface UserBinsResponse {
   bins: UserBinRecord[];
+  meta?: { unprocessedLiquidityEventCount?: unknown } | null;
   [key: string]: unknown;
 }
 
@@ -399,6 +401,13 @@ function parseBps(value: string | undefined, fallback: number, label: string): n
   return parsed;
 }
 
+/** The wallet as given, once it is known to be one: it goes into web addresses as it is, where "?" or "/" would ask another question. */
+function parseWallet(wallet: string | undefined): string {
+  if (!wallet) throw new Error("--wallet is required");
+  if (!/^S[PM][0-9A-HJKMNP-TV-Z]+$/.test(wallet) || !validateStacksAddress(wallet)) throw new Error("--wallet must be a Stacks mainnet address");
+  return wallet;
+}
+
 function normalizeTxId(txid: string): string {
   return txid.startsWith("0x") ? txid : `0x${txid}`;
 }
@@ -447,7 +456,7 @@ async function getBins(poolId: string): Promise<BinsResponse> {
 }
 
 async function getUserBins(wallet: string, poolId: string): Promise<Array<{ binId: number; userLiquidity: bigint; price?: string | number }>> {
-  const response = await fetchJson<UserBinsResponse>(
+  const response = (await fetchJson<UserBinsResponse | null>(
     `${BITFLOW_API}/api/app/v1/users/${wallet}/positions/${poolId}/bins?fresh=true`
   ).catch((error: unknown): UserBinsResponse => {
     // A wallet with nothing there gets this 404, or a list of bins at zero (both seen on 23 December).
@@ -455,18 +464,24 @@ async function getUserBins(wallet: string, poolId: string): Promise<Array<{ binI
     // same time, refuse. Any other failure is not an answer about the position.
     if (error instanceof HttpError && error.status === 404 && /has no pool bins/.test(error.body)) return { bins: [] };
     throw error;
-  });
+  })) ?? ({} as UserBinsResponse);
   // An empty result is told to the person as "nothing held", so it may come only from an answer read
   // whole: a list, whose every row names a bin and an amount. Anything else fails here.
   if (!Array.isArray(response.bins)) throw new Error(`Bitflow's position answer for ${poolId} has no list of bins`);
-  return response.bins
+  const held = response.bins
     .map((bin) => ({
-      binId: Number(asBigInt(bin.bin_id, "a user bin's id")),
+      binId: Number(asBigInt(bin?.bin_id, "a user bin's id")),
       userLiquidity: asBigInt(bin.userLiquidity ?? bin.user_liquidity ?? bin.liquidity, "a user bin's liquidity"),
       price: bin.price,
     }))
     .filter((bin) => bin.userLiquidity > 0n)
     .sort((a, b) => a.binId - b.binId);
+  // Bitflow counts the pool changes it has yet to read (0 every time it was looked at, on 23 December). An
+  // empty answer while some are waiting is not one read whole.
+  if (held.length === 0 && Number(response.meta?.unprocessedLiquidityEventCount ?? 0) !== 0) {
+    throw new Error(`Bitflow has not finished reading the latest changes in ${poolId}, so its empty answer is not taken as nothing held. Try again shortly`);
+  }
+  return held;
 }
 
 async function getStxAvailable(wallet: string): Promise<bigint> {
@@ -757,11 +772,10 @@ function buildPostConditions(context: Context) {
 
 async function collectContext(opts: SharedOptions): Promise<Context> {
   if (!opts.poolId) throw new Error("--pool-id is required");
-  if (!opts.wallet) throw new Error("--wallet is required");
+  const wallet = parseWallet(opts.wallet);
   // It goes into web addresses as it is, where "?" or "#" would ask Bitflow a different question.
   if (!/^[A-Za-z0-9_-]+$/.test(opts.poolId)) throw new Error("--pool-id may hold only letters, digits, - and _");
   const poolId = opts.poolId;
-  const wallet = opts.wallet;
   const minGasReserve = asBigInt(opts.minGasReserveUstx ?? DEFAULT_MIN_GAS_RESERVE_USTX, "--min-gas-reserve-ustx");
 
   const [pool, bins, userBins, stxAvailable, pending, routerContract] = await Promise.all([
@@ -1414,10 +1428,10 @@ async function runDoctor(opts: SharedOptions): Promise<void> {
     // that has not yet seen which pools the wallet holds can still run its health
     // check first, as this skill's manual asks; `status` and `plan` check the pool.
     try {
-      if (!opts.wallet) throw new Error("--wallet is required");
+      const wallet = parseWallet(opts.wallet);
       const [stxAvailable, pending, routerContract, routerInterface] = await Promise.all([
-        getStxAvailable(opts.wallet),
-        getPendingTransactions(opts.wallet),
+        getStxAvailable(wallet),
+        getPendingTransactions(wallet),
         getContract(HODLMM_LIQUIDITY_ROUTER),
         getContractInterface(HODLMM_LIQUIDITY_ROUTER),
       ]);

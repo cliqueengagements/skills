@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { Command } from "commander";
+import { Command, CommanderError } from "commander";
 import {
   AnchorMode,
   Pc,
@@ -305,9 +305,13 @@ function printOutput(output: Output): void {
   print(output);
 }
 
-function printFatal(error: unknown): void {
-  const message = error instanceof Error ? error.message : String(error);
-  print({ error: message });
+/**
+ * A run that could not finish. `status` and `action` are said as well as the reason: a caller
+ * that reads `status` took a payload without one for an answer.
+ */
+function printFatal(action: string, error: unknown): void {
+  const message = (error instanceof Error ? error.message : String(error)).trim();
+  print({ status: "error", action, error: message || `${action} failed without a reason (${error instanceof Error ? error.name : typeof error})` });
   process.exitCode = 1;
 }
 
@@ -316,7 +320,7 @@ function printActionError(action: string, error: unknown): void {
     blocked(action, error.code, error.message, error.next, error.data);
     return;
   }
-  printFatal(error);
+  printFatal(action, error);
 }
 
 function blocked(action: string, code: string, message: string, next: string, data: JsonMap = {}): void {
@@ -1505,7 +1509,10 @@ const program = new Command();
 
 program
   .name("bitflow-hodlmm-withdraw")
-  .description("Withdraw Bitflow HODLMM liquidity across selected bins on Stacks mainnet.");
+  .description("Withdraw Bitflow HODLMM liquidity across selected bins on Stacks mainnet.")
+  // A command line that cannot be read throws here instead of exiting, so its reason reaches
+  // stdout as JSON like every other one. The commands added below inherit this.
+  .exitOverride();
 
 function addSharedOptions(command: Command): Command {
   return command
@@ -1549,4 +1556,14 @@ addSharedOptions(
     .option("--wait-seconds <seconds>", "Seconds to poll Hiro for tx inclusion", String(DEFAULT_WAIT_SECONDS))
 ).action((opts) => runExit(opts));
 
-program.parse();
+try {
+  program.parse();
+} catch (error) {
+  // `--help` and a bare call end here too, their text already printed: they keep their own exit code.
+  if (!(error instanceof CommanderError)) throw error;
+  if (error.exitCode === 0 || error.code === "commander.help") process.exitCode = error.exitCode;
+  else {
+    const named = program.commands.find((command) => command.name() === program.args[0]);
+    printFatal(named?.name() ?? "unknown", new Error(error.message.replace(/^error: /, "")));
+  }
+}

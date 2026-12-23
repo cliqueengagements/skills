@@ -108,10 +108,10 @@ All outputs are JSON to stdout.
 { "status": "blocked", "action": "...", "data": {}, "error": { "code": "...", "message": "...", "next": "..." } }
 ```
 
-**Error:**
+**Error** (exit code 1), including a command line that cannot be read, such as a missing `--wallet`:
 
 ```json
-{ "error": "descriptive message" }
+{ "status": "error", "action": "...", "error": "descriptive message" }
 ```
 
 ## Known constraints

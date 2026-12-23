@@ -74,6 +74,17 @@ class BlockedError extends Error {
   }
 }
 
+/**
+ * A server's refusal. Its body is kept here for the code to read and stays out of the message, which
+ * is shown to a person: those words are the server's, not this skill's.
+ */
+class HttpError extends Error {
+  constructor(readonly status: number, url: string, readonly body: string) {
+    super(`HTTP ${status} from ${url}`);
+    this.name = "HttpError";
+  }
+}
+
 interface AppPoolToken {
   contract: string;
   symbol?: string;
@@ -347,14 +358,15 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   try {
     const response = await fetch(url, { ...init, signal: controller.signal });
     if (!response.ok) {
-      const body = await response.text().catch(() => "");
-      throw new Error(`HTTP ${response.status} from ${url}${body ? `: ${body.slice(0, 160)}` : ""}`);
+      throw new HttpError(response.status, url, await response.text().catch(() => ""));
     }
     return (await response.json()) as T;
   } catch (error) {
     if (error instanceof Error && error.name === "AbortError") {
       throw new Error(`Request timed out after ${FETCH_TIMEOUT_MS}ms: ${url}`);
     }
+    // The parser's own message quotes the start of what the server sent.
+    if (error instanceof SyntaxError) throw new Error(`The answer from ${url} was not JSON`);
     throw error;
   } finally {
     clearTimeout(timer);
@@ -437,7 +449,13 @@ async function getBins(poolId: string): Promise<BinsResponse> {
 async function getUserBins(wallet: string, poolId: string): Promise<Array<{ binId: number; userLiquidity: bigint; price?: string | number }>> {
   const response = await fetchJson<UserBinsResponse>(
     `${BITFLOW_API}/api/app/v1/users/${wallet}/positions/${poolId}/bins?fresh=true`
-  );
+  ).catch((error: unknown): UserBinsResponse => {
+    // A wallet that never held the pool gets a 404 saying so, one that left it gets bins of zero: both
+    // hold nothing. The same 404 is given for a pool that does not exist, which `getPool`, asked at the
+    // same time, refuses by itself. Any other failure is not an answer about the position.
+    if (error instanceof HttpError && error.status === 404 && /has no pool bins/.test(error.body)) return { bins: [] };
+    throw error;
+  });
   const bins = Array.isArray(response.bins) ? response.bins : [];
   return bins
     .map((bin) => ({
@@ -595,7 +613,14 @@ function selectCandidates(
   const withdrawBps = parseBps(opts.withdrawBps, DEFAULT_WITHDRAW_BPS, "--withdraw-bps");
   const slippageBps = parseBps(opts.slippageBps, DEFAULT_SLIPPAGE_BPS, "--slippage-bps");
   const sortedUserBins = [...userBins].sort((a, b) => a.binId - b.binId);
-  if (!sortedUserBins.length) throw new Error("No HODLMM user bins found");
+  if (!sortedUserBins.length) {
+    throw new BlockedError(
+      "NO_POSITION",
+      `Bitflow shows nothing held by this wallet in pool ${opts.poolId}`,
+      "Check which pool holds the position. If it was added in the last few minutes, try again shortly.",
+      { poolId: opts.poolId, wallet: opts.wallet }
+    );
+  }
 
   const makeAmount = (userLiquidity: bigint) => explicitAmount ?? (() => {
     const computed = (userLiquidity * BigInt(withdrawBps)) / 10_000n;

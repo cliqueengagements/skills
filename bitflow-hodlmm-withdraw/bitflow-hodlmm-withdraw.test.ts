@@ -3,7 +3,8 @@
  *
  * `doctor` used to leave stdout empty when `--wallet` was missing, and print a bare `{ "error" }`
  * with no `status` when a read failed. A caller that keeps only stdout saw exit 1 and no reason,
- * and one that reads `status` took the failure for an answer.
+ * and one that reads `status` took the failure for an answer. The reason is this skill's own words:
+ * a server's answer is never quoted in it.
  *
  * Each case runs the real command line in its own process, with `fetch` answered by a preload, so
  * nothing leaves the machine.
@@ -20,18 +21,39 @@ const WALLET = "SP2RGCKAQH0ZZD0WEVB38H128DZ1M2S5V3ST871NF";
 const dir = mkdtempSync(join(tmpdir(), "hodlmm-withdraw-test-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
+/** A network where everything about pool dlmm_1 reads, except the wallet's position, which `position` answers. */
+const pool = (position: string) => `
+    if (url.includes("/positions/")) { ${position} }
+    if (url.includes("/pools/")) return Response.json({ poolId: "dlmm_1", poolStatus: true, poolContract: "SP000000000000000000002Q6VF78.pool", tokens: {
+      tokenX: { contract: "SP000000000000000000002Q6VF78.x", symbol: "X", decimals: 8 }, tokenY: { contract: "SP000000000000000000002Q6VF78.y", symbol: "Y", decimals: 6 } } });
+    if (url.includes("/quotes/v1/bins/")) return Response.json({ active_bin_id: 460, bins: [] });
+    if (url.includes("/v2/contracts/interface/")) return Response.json({ functions: [{ name: "withdraw-liquidity-same-multi", access: "public" }],
+      fungible_tokens: [{ name: "pool-token" }], non_fungible_tokens: [{ name: "pool-token-id" }] });
+    if (url.includes("/extended/v1/contract/")) return Response.json({ canonical: true });
+    if (url.includes("/mempool")) return Response.json({ total: 0, results: [] });
+    return Response.json({ balance: "7309349", locked: "0" });`;
+
 /** What the network does in one case: the body of a `fetch` that is given the address asked for. */
 const NETWORK = {
   down: `throw new Error("Unable to connect");`,
-  "down without a word": `throw new Error("");`,
-  "answering 503": `return new Response("busy", { status: 503 });`,
-  "answering something that is not JSON": `return new Response("<html>", { status: 200 });`,
+  "down without a word": `throw new Error(" ");`,
+  "answering 503": `return new Response("PLANTED words", { status: 503 });`,
+  "answering 404 about something else": `return Response.json({ detail: "PLANTED words" }, { status: 404 });`,
+  "answering something that is not JSON": `return new Response("PLANTED words", { status: 200 });`,
   up: `
     if (url.includes("/v2/contracts/interface/")) return Response.json({ functions: [{ name: "withdraw-liquidity-same-multi", access: "public" }] });
     if (url.includes("/extended/v1/contract/")) return Response.json({ canonical: true });
     if (url.includes("/mempool")) return Response.json({ total: 0, results: [] });
     if (url.includes("/extended/v1/address/")) return Response.json({ balance: "7309349", locked: "0", stx: { balance: "7309349", locked: "0" } });
     throw new Error("unstubbed address in test: " + url);`,
+  "up, and the wallet never held the pool": pool(`return Response.json({ detail: "Pool dlmm_1 not found or user X has no pool bins" }, { status: 404 });`),
+  "up, and the wallet left the pool": pool(`return Response.json({ bins: [{ bin_id: 460, price: 1, userLiquidity: 0 }] });`),
+  "up, and the position cannot be read": pool(`return Response.json({ detail: "PLANTED words" }, { status: 404 });`),
+  "up, and there is no such pool": `
+    if (url.includes("/positions/")) return Response.json({ detail: "Pool dlmm_1 not found or user X has no pool bins" }, { status: 404 });
+    if (url.includes("/pools/")) return Response.json({ detail: "PLANTED words" }, { status: 404 });
+    await new Promise((later) => setTimeout(later, 50));
+    return Response.json({});`,
 } as const;
 
 function run(args: string[], network: keyof typeof NETWORK) {
@@ -43,16 +65,19 @@ function run(args: string[], network: keyof typeof NETWORK) {
 
 describe("a failed run says why on stdout", () => {
   const FAILS: [string, string[], keyof typeof NETWORK, string, RegExp][] = [
-    ["doctor with no wallet", ["doctor"], "up", "doctor", /'--wallet <address>' not specified/],
-    ["doctor with an option it does not have", ["doctor", "--wallet", WALLET, "--bogus"], "up", "doctor", /unknown option '--bogus'/],
-    ["doctor with the network down", ["doctor", "--wallet", WALLET], "down", "doctor", /Unable to connect/],
-    ["doctor when the failure has no words", ["doctor", "--wallet", WALLET], "down without a word", "doctor", /doctor failed without a reason \(Error\)/],
-    ["doctor when a read answers 503", ["doctor", "--wallet", WALLET], "answering 503", "doctor", /HTTP 503 from https:\/\//],
-    ["doctor when a read is not JSON", ["doctor", "--wallet", WALLET], "answering something that is not JSON", "doctor", /\S/],
+    ["doctor with no wallet", ["doctor"], "up", "doctor", /^required option '--wallet <address>' not specified$/],
+    ["doctor with an option it does not have", ["doctor", "--wallet", WALLET, "--bogus"], "up", "doctor", /^unknown option '--bogus'$/],
+    ["doctor with the network down", ["doctor", "--wallet", WALLET], "down", "doctor", /^Unable to connect$/],
+    ["doctor when the failure has no words", ["doctor", "--wallet", WALLET], "down without a word", "doctor", /^doctor failed without a reason \(Error\)$/],
+    ["doctor when a read answers 503", ["doctor", "--wallet", WALLET], "answering 503", "doctor", /^HTTP 503 from https:\/\/\S+$/],
+    ["doctor when a read answers 404", ["doctor", "--wallet", WALLET], "answering 404 about something else", "doctor", /^HTTP 404 from https:\/\/\S+$/],
+    ["doctor when a read is not JSON", ["doctor", "--wallet", WALLET], "answering something that is not JSON", "doctor", /^The answer from https:\/\/\S+ was not JSON$/],
     ["doctor on a pool, with the network down", ["doctor", "--wallet", WALLET, "--pool-id", "dlmm_1"], "down", "doctor", /Unable to connect/],
-    ["status with no pool", ["status", "--wallet", WALLET], "up", "status", /--pool-id is required/],
+    ["status with no pool", ["status", "--wallet", WALLET], "up", "status", /^--pool-id is required$/],
     ["plan with the network down", ["plan", "--wallet", WALLET, "--pool-id", "dlmm_1"], "down", "plan", /Unable to connect/],
-    ["a command it does not have", ["nope"], "up", "unknown", /unknown command 'nope'/],
+    ["plan when the position cannot be read", ["plan", "--wallet", WALLET, "--pool-id", "dlmm_1"], "up, and the position cannot be read", "plan", /^HTTP 404 from \S+\/positions\/\S+$/],
+    ["plan on a pool that does not exist", ["plan", "--wallet", WALLET, "--pool-id", "dlmm_1"], "up, and there is no such pool", "plan", /^HTTP 404 from \S+\/pools\/dlmm_1$/],
+    ["a command it does not have", ["nope"], "up", "unknown", /^unknown command 'nope'$/],
   ];
   for (const [name, args, network, action, why] of FAILS) {
     test(name, () => {
@@ -61,6 +86,23 @@ describe("a failed run says why on stdout", () => {
       const said = JSON.parse(r.out);
       expect(said).toEqual({ status: "error", action, error: expect.stringMatching(why) });
     });
+  }
+});
+
+describe("a wallet that holds nothing in the pool is told so: an answer, not a failure", () => {
+  for (const network of ["up, and the wallet never held the pool", "up, and the wallet left the pool"] as const) {
+    for (const action of ["plan", "status", "doctor"]) {
+      test(`${action}: ${network}`, () => {
+        const r = run([action, "--wallet", WALLET, "--pool-id", "dlmm_1"], network);
+        expect({ code: r.code, said: JSON.parse(r.out) }).toEqual({
+          code: 0,
+          said: {
+            status: "blocked", action, data: { poolId: "dlmm_1", wallet: WALLET },
+            error: { code: "NO_POSITION", message: "Bitflow shows nothing held by this wallet in pool dlmm_1", next: expect.stringContaining("Check which pool") },
+          },
+        });
+      });
+    }
   }
 });
 

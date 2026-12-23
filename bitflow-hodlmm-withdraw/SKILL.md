@@ -119,7 +119,7 @@ All outputs are JSON to stdout.
 ## Known constraints
 
 - `--pool-id` may hold only letters, digits, `-` and `_`.
-- `--wallet` must be a Stacks mainnet address, starting `SP` or `SM`. A name such as `someone.btc` is refused.
+- `--wallet` must be a Stacks mainnet address, starting `SP` or `SM`, or a contract's full name (`SP....name`), since a contract can hold a position too. `run` signs only for a wallet whose key it has, so never for a contract. A name such as `someone.btc` is refused.
 - The skill is wallet-agnostic and pool-agnostic. Any concrete proof wallet or pool is a local proof fixture, not a hardcoded product target.
 - The skill is not an earnings-only harvester.
 - DLP positions are HODLMM pool-token shares by bin. The skill constrains aggregate DLP spend, verifies the pool exposes `pool-token-id`, and adds one `pool-token-id` NFT postcondition for each selected withdrawal bin.

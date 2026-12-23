@@ -408,10 +408,16 @@ function parseBps(value: string | undefined, fallback: number, label: string): n
 const isMainnetAddress = (text: string): boolean =>
   /^S[PM][0-9A-HJKMNP-TV-Z]+$/.test(text) && validateStacksAddress(text) && createAddress(text).hash160.length === 40;
 
-/** The wallet as given, once it is known to be one: it goes into web addresses as it is, where "?" or "/" would ask another question. */
+/** A mainnet address, alone or with a contract's name after a dot, or null. Both go into web addresses, where "?" or "/" would ask another question. */
+function readPrincipal(text: string): { address: string; name?: string } | null {
+  const [, address = "", name] = /^([^.]*)(?:\.([a-zA-Z][a-zA-Z0-9_-]*))?$/.exec(text) ?? [];
+  return isMainnetAddress(address) ? { address, name } : null;
+}
+
+/** The wallet as given, once it is known to be one. A contract can hold a pool position too, so its full name is one. */
 function parseWallet(wallet: string | undefined): string {
   if (!wallet) throw new Error("--wallet is required");
-  if (!isMainnetAddress(wallet)) throw new Error("--wallet must be a Stacks mainnet address (it starts with SP or SM)");
+  if (!readPrincipal(wallet)) throw new Error("--wallet must be a Stacks mainnet address (it starts with SP or SM), or a contract's full name");
   return wallet;
 }
 
@@ -420,8 +426,8 @@ function normalizeTxId(txid: string): string {
 }
 
 function parseContractId(contractId: string): { address: string; name: string } {
-  const [, address, name] = /^(S[PM][0-9A-HJKMNP-TV-Z]+)\.([a-zA-Z][a-zA-Z0-9_-]*)$/.exec(contractId) ?? [];
-  // Bitflow names the pool's contracts, and they go into web addresses too. What it sent is not repeated.
+  const { address, name } = readPrincipal(contractId) ?? {};
+  // Bitflow names the pool's contracts. What it sent is not repeated.
   if (!address || !name) throw new Error("A contract's name is not one Stacks mainnet can hold");
   return { address, name };
 }
@@ -485,8 +491,9 @@ async function getUserBins(wallet: string, poolId: string): Promise<Array<{ binI
     })
     .filter((bin) => bin.userLiquidity > 0n)
     .sort((a, b) => a.binId - b.binId);
-  // With a list, Bitflow counts the pool changes it has yet to read (0 every time it was looked at, on 23 December). A list
-  // with nothing held is not one read whole while that count is anything but 0. The 404 above carries no count.
+  // With a list, Bitflow may count the pool changes it has yet to read (on 23 December every count seen was 0, and one
+  // answer had none). A list with nothing held is not one read whole while that count is anything but 0. The 404 above
+  // carries no count.
   const waiting = response.meta?.unprocessedLiquidityEventCount ?? 0;
   if (held.length === 0 && waiting !== 0 && waiting !== "0") {
     throw new Error(`Bitflow may not have finished reading the latest changes in ${poolId}, so its empty answer is not taken as nothing held. Try again shortly`);

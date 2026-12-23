@@ -34,6 +34,12 @@ const pool = (position: string) => `
     if (url.includes("/mempool")) return Response.json({ total: 0, results: [] });
     return Response.json({ balance: "7309349", locked: "0" });`;
 
+/** The same network, where Bitflow gives the pool's contract this name. */
+const misnamed = (contract: string) => `if (url.includes("PLANTED")) throw new Error("asked: " + url);
+    if (url.includes("/pools/")) return Response.json({ poolId: "dlmm_1", poolStatus: true, poolContract: "${contract}", tokens: {
+      tokenX: { contract: "SP000000000000000000002Q6VF78.x", symbol: "X" }, tokenY: { contract: "SP000000000000000000002Q6VF78.y", symbol: "Y" } } });
+    ${pool(`return Response.json({ bins: [{ bin_id: 460, userLiquidity: "100" }] });`)}`;
+
 /** What the network does in one case: the body of a `fetch` that is given the address asked for. */
 const NETWORK = {
   down: `throw new Error("Unable to connect");`,
@@ -76,10 +82,10 @@ const NETWORK = {
   "up, and the count is a list": pool(`return Response.json({ bins: [], meta: { unprocessedLiquidityEventCount: [] } });`),
   "up, and the count is false": pool(`return Response.json({ bins: [], meta: { unprocessedLiquidityEventCount: false } });`),
   "answering null": `return Response.json(null);`,
-  "up, and Bitflow names a contract that is not one": `if (url.includes("PLANTED")) throw new Error("asked: " + url);
-    if (url.includes("/pools/")) return Response.json({ poolId: "dlmm_1", poolStatus: true, poolContract: "SP000000000000000000002Q6VF78.pool?PLANTED", tokens: {
-      tokenX: { contract: "SP000000000000000000002Q6VF78.x", symbol: "X" }, tokenY: { contract: "SP000000000000000000002Q6VF78.y", symbol: "Y" } } });
-    ${pool(`return Response.json({ bins: [{ bin_id: 460, userLiquidity: "100" }] });`)}`,
+  "up, and Bitflow names a contract with more after it": misnamed("SP000000000000000000002Q6VF78.pool?PLANTED"),
+  "up, and Bitflow names a contract that starts with a digit": misnamed("SP000000000000000000002Q6VF78.0PLANTED"),
+  "up, and Bitflow names a contract at no address": misnamed("SP0/PLANTED.pool"),
+  "up, and Bitflow names an address alone": misnamed("SP000000000000000000002Q6VF78"),
   "up, and a 500 carries the words of an empty position": pool(`return Response.json({ detail: "Pool dlmm_1 not found or user X has no pool bins" }, { status: 500 });`),
   "up, and there is no such pool": `
     if (url.includes("/positions/")) return Response.json({ detail: "Pool dlmm_1 not found or user X has no pool bins" }, { status: 404 });
@@ -115,8 +121,9 @@ describe("a failed run says why on stdout", () => {
     ["plan when the pool contract cannot be read", ["plan", "--wallet", WALLET, "--pool-id", "dlmm_1"], "up, and the wallet holds the pool", "plan", /^The pool contract's get-user-bins could not be read \(HTTP 429\)\. Nothing was built\.$/],
     ["doctor when a read answers null", ["doctor", "--wallet", WALLET], "answering null", "doctor", /^The answer from https:\/\/\S+ was empty$/],
     ["plan when a read answers null", ["plan", "--wallet", WALLET, "--pool-id", "dlmm_1"], "answering null", "plan", /^The answer from https:\/\/\S+ was empty$/],
-    ["plan when Bitflow names a contract that is not one", ["plan", "--wallet", WALLET, "--pool-id", "dlmm_1"], "up, and Bitflow names a contract that is not one", "plan",
-      /^A contract's name is not one Stacks mainnet can hold$/],
+    ...(["up, and Bitflow names a contract with more after it", "up, and Bitflow names a contract that starts with a digit", "up, and Bitflow names a contract at no address",
+      "up, and Bitflow names an address alone"] as const).map((network): [string, string[], keyof typeof NETWORK, string, RegExp] =>
+      [`plan: ${network}`, ["plan", "--wallet", WALLET, "--pool-id", "dlmm_1"], network, "plan", /^A contract's name is not one Stacks mainnet can hold$/]),
     ["a command it does not have", ["nope"], "up", "unknown", /^unknown command 'nope'$/],
   ];
   for (const [name, args, network, action, why] of FAILS) {
@@ -189,9 +196,11 @@ describe("a position answer that was not read whole is a failure, never \"nothin
 
 describe("the wallet address is checked before it goes into a web address", () => {
   const OTHERS: [string, string][] = [
-    ["a query added", `${WALLET}?x=1`], ["a path", `../${WALLET}`], ["a contract", `${WALLET}.pool`], ["a testnet address", "ST2CY5V39NHDPWSXMW9QDT3HC3GD6Q6XX4CFRK9AG"],
+    ["a query added", `${WALLET}?x=1`], ["a path", `../${WALLET}`], ["a contract with a query added", `${WALLET}.pool?x=1`], ["a contract with a path", `${WALLET}.pool/x`], ["a contract with no name", `${WALLET}.`],
+    ["a contract whose name starts with a digit", `${WALLET}.0pool`], ["two names", `${WALLET}.pool.x`], ["a contract at no real address", `${WALLET.slice(0, -1)}G.pool`],
+    ["a testnet address", "ST2CY5V39NHDPWSXMW9QDT3HC3GD6Q6XX4CFRK9AG"],
     ["one letter wrong", `${WALLET.slice(0, -1)}G`], ["a space after it", `${WALLET} `], ["words", "PLANTED words"], ["nothing", ""],
-    ["small letters", WALLET.toLowerCase()], ["O written for 0", WALLET.replace(/0/g, "O")], ["a name", "someone.btc"],
+    ["small letters", WALLET.toLowerCase()], ["small letters after SP", `SP${WALLET.slice(2).toLowerCase()}`], ["O written for 0", WALLET.replace(/0/g, "O")], ["a name", "someone.btc"],
     ["no hash behind it", "SP37JJX3D"], ["half a hash behind it", "SP2NTQAXBNENTQAXBNECQ2QH8"],
   ];
   for (const [name, wallet] of OTHERS) {
@@ -199,14 +208,14 @@ describe("the wallet address is checked before it goes into a web address", () =
       for (const args of [["doctor", "--wallet", wallet], ["plan", "--wallet", wallet, "--pool-id", "dlmm_1"]]) {
         const r = run(args, "up, and the wallet holds the pool");
         expect({ code: r.code, asked: r.asked, said: JSON.parse(r.out) }).toEqual({
-          code: 1, asked: [], said: { status: "error", action: args[0], error: expect.stringMatching(/^--wallet (?:must be a Stacks mainnet address \(it starts with SP or SM\)|is required)$/) },
+          code: 1, asked: [], said: { status: "error", action: args[0], error: expect.stringMatching(/^--wallet (?:must be a Stacks mainnet address \(it starts with SP or SM\), or a contract's full name|is required)$/) },
         });
       }
     });
   }
 
-  test("a wallet held by several keys, and one that begins with zeros, are wallets", () => {
-    for (const wallet of ["SM3VDXK3WZZSA84XXFKAFAF15NNZX32CTSG82JFQ4", "SP000000000000000000002Q6VF78"]) {
+  test("a wallet held by several keys, one that begins with zeros, and a contract that holds the pool, are wallets", () => {
+    for (const wallet of ["SM3VDXK3WZZSA84XXFKAFAF15NNZX32CTSG82JFQ4", "SP000000000000000000002Q6VF78", `${WALLET}.q518wb`]) {
       const r = run(["status", "--wallet", wallet, "--pool-id", "dlmm_1"], "up, and the wallet holds the pool");
       expect({ wallet, code: r.code, status: JSON.parse(r.out).status, asked: r.asked.some((url) => url.includes(`/users/${wallet}/`)) })
         .toEqual({ wallet, code: 0, status: "success", asked: true });

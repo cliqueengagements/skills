@@ -23,10 +23,11 @@ afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 /** A network where everything about pool dlmm_1 reads, except the wallet's position, which `position` answers. */
 const pool = (position: string) => `
-    if (url.includes("/positions/")) { ${position} }
+    if (url.includes("/positions/")) { if (!url.endsWith("/positions/dlmm_1/bins?fresh=true")) return Response.json({ manualPosition: null }); ${position} }
     if (url.includes("/pools/")) return Response.json({ poolId: "dlmm_1", poolStatus: true, poolContract: "SP000000000000000000002Q6VF78.pool", tokens: {
       tokenX: { contract: "SP000000000000000000002Q6VF78.x", symbol: "X", decimals: 8 }, tokenY: { contract: "SP000000000000000000002Q6VF78.y", symbol: "Y", decimals: 6 } } });
-    if (url.includes("/quotes/v1/bins/")) return Response.json({ active_bin_id: 460, bins: [] });
+    if (url.includes("/quotes/v1/bins/")) return Response.json({ active_bin_id: 460, bins: [{ bin_id: 460, reserve_x: "1000", reserve_y: "1000", liquidity: "1000" }] });
+    if (url.includes("/call-read/")) return new Response("PLANTED words", { status: 429 });
     if (url.includes("/v2/contracts/interface/")) return Response.json({ functions: [{ name: "withdraw-liquidity-same-multi", access: "public" }],
       fungible_tokens: [{ name: "pool-token" }], non_fungible_tokens: [{ name: "pool-token-id" }] });
     if (url.includes("/extended/v1/contract/")) return Response.json({ canonical: true });
@@ -49,6 +50,14 @@ const NETWORK = {
   "up, and the wallet never held the pool": pool(`return Response.json({ detail: "Pool dlmm_1 not found or user X has no pool bins" }, { status: 404 });`),
   "up, and the wallet left the pool": pool(`return Response.json({ bins: [{ bin_id: 460, price: 1, userLiquidity: 0 }] });`),
   "up, and the position cannot be read": pool(`return Response.json({ detail: "PLANTED words" }, { status: 404 });`),
+  "up, and the wallet holds the pool": pool(`return Response.json({ bins: [{ bin_id: 460, price: 1, userLiquidity: "100" }, { bin_id: 461, price: 1, userLiquidity: 0 }] });`),
+  "up, and the position has no list": pool(`return Response.json({});`),
+  "up, and the position's list is not one": pool(`return Response.json({ bins: { 460: 100 } });`),
+  "up, and a bin has no id": pool(`return Response.json({ bins: [{ binId: 460, userLiquidity: "100" }] });`),
+  "up, and a bin's id is not a number": pool(`return Response.json({ bins: [{ bin_id: "PLANTED words", userLiquidity: "100" }] });`),
+  "up, and a bin has no amount": pool(`return Response.json({ bins: [{ bin_id: 460, shares: "100" }] });`),
+  "up, and a bin's amount is blank": pool(`return Response.json({ bins: [{ bin_id: 460, userLiquidity: " " }] });`),
+  "up, and a bin's amount is words": pool(`return Response.json({ bins: [{ bin_id: 460, userLiquidity: "PLANTED words" }] });`),
   "up, and there is no such pool": `
     if (url.includes("/positions/")) return Response.json({ detail: "Pool dlmm_1 not found or user X has no pool bins" }, { status: 404 });
     if (url.includes("/pools/")) return Response.json({ detail: "PLANTED words" }, { status: 404 });
@@ -77,6 +86,7 @@ describe("a failed run says why on stdout", () => {
     ["plan with the network down", ["plan", "--wallet", WALLET, "--pool-id", "dlmm_1"], "down", "plan", /Unable to connect/],
     ["plan when the position cannot be read", ["plan", "--wallet", WALLET, "--pool-id", "dlmm_1"], "up, and the position cannot be read", "plan", /^HTTP 404 from \S+\/positions\/\S+$/],
     ["plan on a pool that does not exist", ["plan", "--wallet", WALLET, "--pool-id", "dlmm_1"], "up, and there is no such pool", "plan", /^HTTP 404 from \S+\/pools\/dlmm_1$/],
+    ["plan when the pool contract cannot be read", ["plan", "--wallet", WALLET, "--pool-id", "dlmm_1"], "up, and the wallet holds the pool", "plan", /^The pool contract's get-user-bins could not be read \(HTTP 429\)\. Nothing was built\.$/],
     ["a command it does not have", ["nope"], "up", "unknown", /^unknown command 'nope'$/],
   ];
   for (const [name, args, network, action, why] of FAILS) {
@@ -106,7 +116,40 @@ describe("a wallet that holds nothing in the pool is told so: an answer, not a f
   }
 });
 
+describe("a position answer that was not read whole is a failure, never \"nothing held\"", () => {
+  const UNREAD: [keyof typeof NETWORK, RegExp][] = [
+    ["up, and the position has no list", /^Bitflow's position answer for dlmm_1 has no list of bins$/],
+    ["up, and the position's list is not one", /^Bitflow's position answer for dlmm_1 has no list of bins$/],
+    ["up, and a bin has no id", /^a user bin's id is missing$/],
+    ["up, and a bin's id is not a number", /^a user bin's id is not a valid integer$/],
+    ["up, and a bin has no amount", /^a user bin's liquidity is missing$/],
+    ["up, and a bin's amount is blank", /^a user bin's liquidity is not a valid integer$/],
+    ["up, and a bin's amount is words", /^a user bin's liquidity is not a valid integer$/],
+  ];
+  for (const [network, why] of UNREAD) {
+    test(network, () => {
+      const r = run(["plan", "--wallet", WALLET, "--pool-id", "dlmm_1"], network);
+      expect({ code: r.code, said: JSON.parse(r.out) }).toEqual({ code: 1, said: { status: "error", action: "plan", error: expect.stringMatching(why) } });
+    });
+  }
+
+  test("a pool id that would ask Bitflow a different question is refused", () => {
+    for (const id of ["dlmm_1?", "dlmm_1?x=1", "dlmm_1#x", "dlmm_1/x", "../dlmm_1", "dlmm_1 ", "dlmm%5f1"]) {
+      const r = run(["status", "--wallet", WALLET, "--pool-id", id], "up, and the wallet holds the pool");
+      expect({ id, code: r.code, said: JSON.parse(r.out) }).toEqual({
+        id, code: 1, said: { status: "error", action: "status", error: "--pool-id may hold only letters, digits, - and _" },
+      });
+    }
+  });
+});
+
 describe("what did not fail is unchanged", () => {
+  test("a wallet that holds the pool is shown the bins it holds", () => {
+    const r = run(["status", "--wallet", WALLET, "--pool-id", "dlmm_1"], "up, and the wallet holds the pool");
+    const said = JSON.parse(r.out);
+    expect({ code: r.code, status: said.status, bins: said.data.selectedBins.map((bin: { binId: number }) => bin.binId) }).toEqual({ code: 0, status: "success", bins: [460] });
+  });
+
   test("doctor on a wallet it could read succeeds, exit 0", () => {
     const r = run(["doctor", "--wallet", WALLET], "up");
     expect({ code: r.code, err: r.err }).toEqual({ code: 0, err: "" });

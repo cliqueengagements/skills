@@ -377,11 +377,11 @@ function asBigInt(value: string | number | bigint | null | undefined, label: str
   if (value === null || value === undefined || value === "") {
     throw new Error(`${label} is missing`);
   }
-  try {
-    return BigInt(value);
-  } catch {
-    throw new Error(`${label} is not a valid integer: ${value}`);
-  }
+  // Digits or a whole number only: `BigInt` also reads " ", [] and false as 0. The value is not
+  // repeated, since it may be a server's.
+  const whole = typeof value === "bigint" || (typeof value === "number" ? Number.isInteger(value) : typeof value === "string" && /^-?[0-9]+$/.test(value));
+  if (!whole) throw new Error(`${label} is not a valid integer`);
+  return BigInt(value);
 }
 
 function parsePositiveBigInt(value: string | undefined, label: string): bigint | null {
@@ -450,20 +450,22 @@ async function getUserBins(wallet: string, poolId: string): Promise<Array<{ binI
   const response = await fetchJson<UserBinsResponse>(
     `${BITFLOW_API}/api/app/v1/users/${wallet}/positions/${poolId}/bins?fresh=true`
   ).catch((error: unknown): UserBinsResponse => {
-    // A wallet that never held the pool gets a 404 saying so, one that left it gets bins of zero: both
-    // hold nothing. The same 404 is given for a pool that does not exist, which `getPool`, asked at the
-    // same time, refuses by itself. Any other failure is not an answer about the position.
+    // A wallet with nothing there gets this 404, or a list of bins at zero (both seen on 23 December).
+    // The same 404 is given for a pool that does not exist, which `getPool` and `getBins`, asked at the
+    // same time, refuse. Any other failure is not an answer about the position.
     if (error instanceof HttpError && error.status === 404 && /has no pool bins/.test(error.body)) return { bins: [] };
     throw error;
   });
-  const bins = Array.isArray(response.bins) ? response.bins : [];
-  return bins
+  // An empty result is told to the person as "nothing held", so it may come only from an answer read
+  // whole: a list, whose every row names a bin and an amount. Anything else fails here.
+  if (!Array.isArray(response.bins)) throw new Error(`Bitflow's position answer for ${poolId} has no list of bins`);
+  return response.bins
     .map((bin) => ({
-      binId: Number(bin.bin_id),
-      userLiquidity: asBigInt(bin.userLiquidity ?? bin.user_liquidity ?? bin.liquidity, `user bin ${bin.bin_id} liquidity`),
+      binId: Number(asBigInt(bin.bin_id, "a user bin's id")),
+      userLiquidity: asBigInt(bin.userLiquidity ?? bin.user_liquidity ?? bin.liquidity, "a user bin's liquidity"),
       price: bin.price,
     }))
-    .filter((bin) => Number.isFinite(bin.binId) && bin.userLiquidity > 0n)
+    .filter((bin) => bin.userLiquidity > 0n)
     .sort((a, b) => a.binId - b.binId);
 }
 
@@ -756,6 +758,8 @@ function buildPostConditions(context: Context) {
 async function collectContext(opts: SharedOptions): Promise<Context> {
   if (!opts.poolId) throw new Error("--pool-id is required");
   if (!opts.wallet) throw new Error("--wallet is required");
+  // It goes into web addresses as it is, where "?" or "#" would ask Bitflow a different question.
+  if (!/^[A-Za-z0-9_-]+$/.test(opts.poolId)) throw new Error("--pool-id may hold only letters, digits, - and _");
   const poolId = opts.poolId;
   const wallet = opts.wallet;
   const minGasReserve = asBigInt(opts.minGasReserveUstx ?? DEFAULT_MIN_GAS_RESERVE_USTX, "--min-gas-reserve-ustx");
@@ -1173,10 +1177,16 @@ function txProofData(context: Context, signer: { source: string; address: string
  */
 async function readPool(context: Context, functionName: string, functionArgs: ClarityValue[]): Promise<ClarityValue> {
   const { address, name } = parseContractId(context.pool.poolContract);
-  return fetchCallReadOnlyFunction({
-    contractAddress: address, contractName: name, functionName, functionArgs,
-    senderAddress: context.wallet, network: STACKS_MAINNET,
-  });
+  try {
+    return await fetchCallReadOnlyFunction({
+      contractAddress: address, contractName: name, functionName, functionArgs,
+      senderAddress: context.wallet, network: STACKS_MAINNET,
+    });
+  } catch (error) {
+    // The library's message quotes the node's whole answer. Only the status is kept.
+    const status = /Response (\d{3})\b/.exec(error instanceof Error ? error.message : "")?.[1];
+    throw new Error(`The pool contract's ${functionName} could not be read${status ? ` (HTTP ${status})` : ""}. Nothing was built.`);
+  }
 }
 
 function okValue(cv: ClarityValue, label: string): ClarityValue {

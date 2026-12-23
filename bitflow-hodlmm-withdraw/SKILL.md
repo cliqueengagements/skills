@@ -108,6 +108,8 @@ All outputs are JSON to stdout.
 { "status": "blocked", "action": "...", "data": {}, "error": { "code": "...", "message": "...", "next": "..." } }
 ```
 
+`NO_POSITION` (blocked, exit code 0) means Bitflow's answer was read whole and shows nothing held by this wallet in that pool. An answer that could not be read is an error, never `NO_POSITION`.
+
 **Error** (exit code 1), including a command line that cannot be read, such as a missing `--wallet`:
 
 ```json
@@ -116,6 +118,7 @@ All outputs are JSON to stdout.
 
 ## Known constraints
 
+- `--pool-id` may hold only letters, digits, `-` and `_`.
 - The skill is wallet-agnostic and pool-agnostic. Any concrete proof wallet or pool is a local proof fixture, not a hardcoded product target.
 - The skill is not an earnings-only harvester.
 - DLP positions are HODLMM pool-token shares by bin. The skill constrains aggregate DLP spend, verifies the pool exposes `pool-token-id`, and adds one `pool-token-id` NFT postcondition for each selected withdrawal bin.
